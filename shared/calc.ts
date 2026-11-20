@@ -7,6 +7,8 @@
  *  - R² = 1 − SSres / SStot.
  *  - 1RM estimado = carga a la que la recta alcanza la velocidad del 1RM: 1RM = (V1RM − a) / b.
  *  - Velocidad en un X % 1RM = a + b · (X/100 · 1RM); carga equivalente = X/100 · 1RM.
+ *  Estos criterios son los de SENTADILLA y PRESS DE BANCA (VMP). El remo tumbado (VMAX) tiene su propia
+ *  ecuación fija más abajo; nunca se mezclan.
  */
 
 export interface LoadVelocityPoint {
@@ -48,7 +50,7 @@ export const MIN_POINTS = 2;
 /** Por debajo de este nº de cargas se avisa de «estimación poco robusta». */
 export const ROBUST_POINTS = 4;
 /** Porcentajes de la tabla de intensidades. */
-export const PERCENTS = [50, 55, 60, 65, 70, 75, 80] as const;
+export const PERCENTS = [40, 45, 50, 55, 60, 65, 70, 75, 80] as const;
 
 function isPositiveFinite(x: unknown): x is number {
   return typeof x === 'number' && Number.isFinite(x) && x > 0;
@@ -116,7 +118,7 @@ export interface PercentRow {
   load: number;
 }
 
-/** Tabla 50–80 % 1RM en pasos del 5 %. Vacía si no hay recta válida o 1RM. */
+/** Tabla 40–80 % 1RM en pasos del 5 %. Vacía si no hay recta válida o 1RM. */
 export function percentTable(fit: FitResult, oneRM: number | null): PercentRow[] {
   if (!isValidCurve(fit) || oneRM == null || !(oneRM > 0)) return [];
   return PERCENTS.map((percent) => {
@@ -143,162 +145,71 @@ export function trackingDifference(
 }
 
 /* =====================================================================================
- * REMO TUMBADO (VMAX) — Modelo polinómico de 2.º grado con 1RM medido
- * Espinosa-Retamal, Fink, Jiménez-Lozano, Herrera-Bermudo, Yáñez-García, González-Badillo y
- * Rodríguez-Rosell (2026). J Funct Morphol Kinesiol 11(4):429:
- *  - Relación individual entre %1RM y Vmax ajustada con un polinomio de 2.º grado.
- *  - 1RM determinado directamente (no estimado) y Vmax registrada en esa repetición.
- *  - La ecuación individual se usa para calcular la Vmax correspondiente a cada %1RM.
- * Se ajusta V = a + b·Carga + c·Carga² (kg). Como %1RM = Carga/1RM·100 es un cambio de escala,
- * el ajuste es idéntico al del artículo y se expresa también como V = c0 + c1·%1RM + c2·%1RM².
+ * REMO TUMBADO (VMAX) — Ecuación fija y exclusiva
+ * Rodríguez-Rosell D, Romero A, Osuna D, Jiménez M (2026). Pendiente de publicación.
+ *
+ *   PV = 0,00016693 · L² − 0,04524761 · L + 3,60940856
+ *
+ *  - L  = carga relativa en % 1RM (0–100), NO kilos.
+ *  - PV = velocidad máxima (VMAX), m/s.
+ *  - Sustituye en el remo a cualquier regresión individual: no se ajusta nada con los datos del deportista.
+ *  - Rango válido: 0 < L ≤ 100 (PV entre 0,7539 y 3,6094 m/s). Fuera de él no se extrapola («fuera de rango»).
+ *  - Inversa (PV → %1RM): raíz menor de la cuadrática. El mínimo de la parábola (L ≈ 135,5 %) queda fuera del rango.
+ *  - kg ↔ %1RM con el 1RM medido del remo del deportista: %1RM = 100 · kg / 1RM; kg = % · 1RM / 100.
+ *  - Nunca se usa en sentadilla ni en press de banca.
  * ===================================================================================== */
+export const ROW_EQUATION = { c2: 0.00016693, c1: -0.04524761, c0: 3.60940856 } as const;
+export const ROW_MAX_PERCENT = 100;
 
-export type PolyFitFailure = 'insufficient-points' | 'few-distinct-loads';
+function rowRaw(L: number) {
+  return ROW_EQUATION.c2 * L * L + ROW_EQUATION.c1 * L + ROW_EQUATION.c0;
+}
+/** Límite inferior de VMAX válido (PV en el 100 % 1RM). */
+export const ROW_MIN_VELOCITY = rowRaw(ROW_MAX_PERCENT);
+/** Límite superior (PV en L → 0, excluido). */
+export const ROW_MAX_VELOCITY = ROW_EQUATION.c0;
 
-export interface PolyFitOk {
-  ok: true;
-  n: number;
-  /** V = a + b·Carga + c·Carga² (kg) */
-  a: number;
-  b: number;
-  c: number;
-  r2: number | null;
-  points: ValidPoint[];
-  minLoad: number;
-  maxLoad: number;
+/** VMAX (m/s) para un %1RM. null si el % está fuera de 0 < L ≤ 100. */
+export function rowVelocityAtPercent(percent: number | null | undefined): number | null {
+  if (typeof percent !== 'number' || !Number.isFinite(percent) || percent <= 0 || percent > ROW_MAX_PERCENT) return null;
+  return rowRaw(percent);
 }
 
-export interface PolyFitFail {
-  ok: false;
-  n: number;
-  reason: PolyFitFailure;
-  points: ValidPoint[];
+/** %1RM para una VMAX (raíz menor). null si la VMAX está fuera de rango o el discriminante es negativo. */
+export function rowPercentAtVelocity(pv: number | null | undefined): number | null {
+  if (typeof pv !== 'number' || !Number.isFinite(pv)) return null;
+  const { c2, c1, c0 }: { c2: number; c1: number; c0: number } = ROW_EQUATION;
+  const disc = c1 * c1 - 4 * c2 * (c0 - pv);
+  if (disc < 0 || c2 === 0) return null;
+  const L = (-c1 - Math.sqrt(disc)) / (2 * c2);
+  // Tolerancia mínima por redondeo en el extremo L = 100.
+  if (!Number.isFinite(L) || L <= 0 || L > ROW_MAX_PERCENT + 1e-9) return null;
+  return Math.min(L, ROW_MAX_PERCENT);
 }
 
-export type PolyFitResult = PolyFitOk | PolyFitFail;
-
-export const POLY_MIN_POINTS = 3;
-
-/** Resuelve un sistema 3×3 por eliminación gaussiana con pivoteo parcial. null si es singular. */
-function solve3(m: number[][], v: number[]): number[] | null {
-  const A = m.map((row, i) => [...row, v[i]]);
-  for (let col = 0; col < 3; col++) {
-    let piv = col;
-    for (let r = col + 1; r < 3; r++) if (Math.abs(A[r][col]) > Math.abs(A[piv][col])) piv = r;
-    if (Math.abs(A[piv][col]) < 1e-12) return null;
-    [A[col], A[piv]] = [A[piv], A[col]];
-    for (let r = col + 1; r < 3; r++) {
-      const f = A[r][col] / A[col][col];
-      for (let k = col; k < 4; k++) A[r][k] -= f * A[col][k];
-    }
-  }
-  const x = [0, 0, 0];
-  for (let r = 2; r >= 0; r--) {
-    let s = A[r][3];
-    for (let k = r + 1; k < 3; k++) s -= A[r][k] * x[k];
-    x[r] = s / A[r][r];
-  }
-  return x;
+/** %1RM de una carga en kg con el 1RM medido. null si falta el 1RM o la carga no es válida. */
+export function rowPercentOfLoad(loadKg: number | null | undefined, oneRM: number | null | undefined): number | null {
+  if (!isPositiveFinite(loadKg) || !isPositiveFinite(oneRM)) return null;
+  return (100 * loadKg) / oneRM;
 }
 
-/** Ajuste por mínimos cuadrados V = a + b·Carga + c·Carga². */
-export function polyFit2(points: LoadVelocityPoint[]): PolyFitResult {
-  const p = validPoints(points);
-  const n = p.length;
-  if (n < POLY_MIN_POINTS) return { ok: false, n, reason: 'insufficient-points', points: p };
-  if (new Set(p.map((r) => r.load)).size < 3) return { ok: false, n, reason: 'few-distinct-loads', points: p };
+export type RowReference =
+  | { ok: true; percent: number; velocity: number }
+  | { ok: false; reason: 'missing-one-rm' | 'invalid-load' | 'out-of-range'; percent: number | null };
 
-  // Centrado en la media de las cargas para estabilidad numérica.
-  const m = p.reduce((s, r) => s + r.load, 0) / n;
-  let s1 = 0, s2 = 0, s3 = 0, s4 = 0, t0 = 0, t1 = 0, t2 = 0;
-  for (const r of p) {
-    const u = r.load - m;
-    s1 += u; s2 += u * u; s3 += u ** 3; s4 += u ** 4;
-    t0 += r.velocity; t1 += u * r.velocity; t2 += u * u * r.velocity;
-  }
-  const sol = solve3([[n, s1, s2], [s1, s2, s3], [s2, s3, s4]], [t0, t1, t2]);
-  if (!sol) return { ok: false, n, reason: 'few-distinct-loads', points: p };
-  const [p0, p1, p2] = sol;
-  const a = p0 - p1 * m + p2 * m * m;
-  const b = p1 - 2 * p2 * m;
-  const c = p2;
-
-  const my = t0 / n;
-  const ssTot = p.reduce((s, r) => s + (r.velocity - my) ** 2, 0);
-  const ssRes = p.reduce((s, r) => s + (r.velocity - (a + b * r.load + c * r.load ** 2)) ** 2, 0);
-  const loads = p.map((r) => r.load);
-  return {
-    ok: true, n, a, b, c,
-    r2: ssTot === 0 ? null : 1 - ssRes / ssTot,
-    points: p,
-    minLoad: Math.min(...loads),
-    maxLoad: Math.max(...loads),
-  };
+/** VMAX de referencia de una carga (kg) con la ecuación fija y el 1RM medido. */
+export function rowReferenceVelocity(loadKg: number | null | undefined, oneRM: number | null | undefined): RowReference {
+  if (!isPositiveFinite(oneRM)) return { ok: false, reason: 'missing-one-rm', percent: null };
+  if (!isPositiveFinite(loadKg)) return { ok: false, reason: 'invalid-load', percent: null };
+  const percent = (100 * loadKg) / oneRM;
+  const velocity = rowVelocityAtPercent(percent);
+  return velocity == null ? { ok: false, reason: 'out-of-range', percent } : { ok: true, percent, velocity };
 }
 
-/** Velocidad predicha por el polinomio para una carga (kg). */
-export function polyAt(fit: PolyFitOk, load: number): number {
-  return fit.a + fit.b * load + fit.c * load * load;
-}
-
-/**
- * La curva es válida si la velocidad disminuye con la carga en todo el rango de datos
- * (y hasta el 1RM medido, si se indica). La derivada b + 2c·Carga es lineal: basta comprobar los extremos.
- */
-export function isValidPolyCurve(fit: PolyFitResult, oneRM?: number | null): fit is PolyFitOk {
-  if (!fit.ok) return false;
-  const hi = Math.max(fit.maxLoad, isPositiveFinite(oneRM) ? oneRM : 0);
-  const d = (l: number) => fit.b + 2 * fit.c * l;
-  return d(fit.minLoad) < 0 && d(hi) < 0;
-}
-
-/** Coeficientes en función del %1RM: V = c0 + c1·%1RM + c2·%1RM². */
-export function polyPercentCoefficients(fit: PolyFitOk, oneRM: number) {
-  const k = oneRM / 100;
-  return { c0: fit.a, c1: fit.b * k, c2: fit.c * k * k };
-}
-
-/** Tabla 50–80 % 1RM con el polinomio y el 1RM medido. Vacía si la curva no es válida o falta el 1RM. */
-export function polyPercentTable(fit: PolyFitResult, oneRM: number | null | undefined): PercentRow[] {
-  if (!isPositiveFinite(oneRM) || !isValidPolyCurve(fit, oneRM)) return [];
-  return PERCENTS.map((percent) => {
-    const load = (percent / 100) * oneRM;
-    return { percent, load, velocity: polyAt(fit, load) };
-  });
-}
-
-/** Velocidad de referencia del pre-test (modelo polinómico) para una carga. */
-export function polyReferenceVelocity(preFit: PolyFitResult, load: number | null | undefined): number | null {
-  if (!isValidPolyCurve(preFit) || !isPositiveFinite(load)) return null;
-  return polyAt(preFit, load);
-}
-
-/** Diferencia = velocidad 1.ª repetición − referencia del pre-test (modelo polinómico). */
-export function polyTrackingDifference(
-  preFit: PolyFitResult,
-  load: number | null | undefined,
-  firstRepVelocity: number | null | undefined,
-): number | null {
-  const ref = polyReferenceVelocity(preFit, load);
-  if (ref == null || !isPositiveFinite(firstRepVelocity)) return null;
-  return firstRepVelocity - ref;
-}
-
-export type PolyWarning =
-  | PolyFitFailure
-  | 'few-points'
-  | 'non-decreasing'
-  | 'missing-one-rm'
-  | 'load-above-one-rm';
-
-export function polyTestWarnings(fit: PolyFitResult, oneRM: number | null | undefined): PolyWarning[] {
-  if (!fit.ok) return [fit.reason];
-  const w: PolyWarning[] = [];
-  if (fit.n < ROBUST_POINTS) w.push('few-points');
-  if (!isValidPolyCurve(fit, oneRM)) w.push('non-decreasing');
-  if (!isPositiveFinite(oneRM)) w.push('missing-one-rm');
-  else if (fit.maxLoad > oneRM) w.push('load-above-one-rm');
-  return w;
+/** Tabla de intensidades del remo (40–80 %): VMAX de la ecuación y carga con el 1RM medido. Vacía sin 1RM. */
+export function rowPercentTable(oneRM: number | null | undefined): PercentRow[] {
+  if (!isPositiveFinite(oneRM)) return [];
+  return PERCENTS.map((percent) => ({ percent, load: (percent / 100) * oneRM, velocity: rowRaw(percent) }));
 }
 
 export type FitWarning =
@@ -378,4 +289,39 @@ export function velocityLossPercent(first: number | null | undefined, slowest: n
 export function effortIndex(first: number | null | undefined, slowest: number | null | undefined): number | null {
   const vl = velocityLossPercent(first, slowest);
   return vl == null ? null : (first as number) * vl;
+}
+
+/* ======================================================================
+ * Estado del deportista: ¿cómo llega hoy respecto a su nivel inicial (Pre-test del ciclo)?
+ *   Diferencia (%) = (Velocidad actual − Velocidad de referencia) / Velocidad de referencia × 100
+ * Referencia (sin extrapolar):
+ *  - Sentadilla y press de banca: recta individual del Pre-test, solo dentro del rango de cargas del Pre-test.
+ *  - Remo tumbado: ecuación fija con %1RM = 100 · carga / 1RM del Pre-test, solo entre 0 y 100 % 1RM.
+ * Indica cuánto más rápido o más lento se movió la carga; no es una medida absoluta de preparación física.
+ * ====================================================================== */
+export type StatusReference = { ok: true; velocity: number } | { ok: false; reason: string };
+
+export function linearStatusReference(preFit: FitResult, load: number | null | undefined): StatusReference {
+  if (!preFit.ok) return { ok: false, reason: 'no hay Pre-test con curva válida' };
+  if (preFit.b >= 0) return { ok: false, reason: 'la curva del Pre-test no tiene pendiente negativa' };
+  if (!isPositiveFinite(load)) return { ok: false, reason: 'carga no válida' };
+  const loads = preFit.points.map((p) => p.load);
+  const min = Math.min(...loads);
+  const max = Math.max(...loads);
+  if (load < min - 1e-9 || load > max + 1e-9) return { ok: false, reason: `carga fuera del rango del Pre-test (${min}–${max} kg)` };
+  return { ok: true, velocity: velocityAtLoad(preFit, load) };
+}
+
+export function rowStatusReference(load: number | null | undefined, preOneRM: number | null | undefined): StatusReference {
+  const r = rowReferenceVelocity(load, preOneRM);
+  if (r.ok) return { ok: true, velocity: r.velocity };
+  if (r.reason === 'missing-one-rm') return { ok: false, reason: 'falta el 1RM del Pre-test' };
+  if (r.reason === 'invalid-load') return { ok: false, reason: 'carga no válida' };
+  return { ok: false, reason: `${Math.round((r.percent as number) * 10) / 10} % 1RM fuera del rango 0–100 %` };
+}
+
+/** Diferencia porcentual respecto a la referencia. null si algún valor no es válido. */
+export function statusDifferencePercent(current: number | null | undefined, reference: number | null | undefined): number | null {
+  if (!isPositiveFinite(current) || !isPositiveFinite(reference)) return null;
+  return ((current - reference) / reference) * 100;
 }

@@ -202,3 +202,48 @@ export function TrackingChart({ points, vt, relative = false }: { points: Tracki
     />
   );
 }
+
+/* ---------- Seguimiento: evolución temporal de V1 y V2 ---------- */
+export interface V1V2Point {
+  label: string;
+  load: number | null;
+  v1: number | null;
+  v2: number | null;
+}
+
+export function V1V2Chart({ points, vt }: { points: V1V2Point[]; vt: string }) {
+  const labels = points.map((p) => (p.load != null ? [p.label, `${fmt(p.load, 1)} kg`] : [p.label]));
+  return (
+    <Chart
+      type="line"
+      data={{
+        labels,
+        datasets: [
+          { label: `V1 · ${vt} rep. más rápida`, data: points.map((p) => p.v1), borderColor: ACCENT, backgroundColor: ACCENT, pointRadius: 4, spanGaps: true, tension: 0 },
+          { label: `V2 · ${vt} última rep.`, data: points.map((p) => p.v2), borderColor: INK, backgroundColor: INK, borderDash: [5, 4], pointRadius: 4, spanGaps: true, tension: 0 },
+        ],
+      }}
+      options={{
+        maintainAspectRatio: false,
+        animation: false,
+        interaction: { mode: 'index', intersect: false },
+        scales: {
+          x: { title: { display: true, text: 'Sesión (fecha · carga principal)', font: FONT } },
+          y: { title: { display: true, text: `${vt} (m/s)`, font: FONT } },
+        },
+        plugins: {
+          legend: { position: 'bottom', labels: { boxWidth: 10, font: FONT } },
+          tooltip: {
+            callbacks: {
+              title: (items) => {
+                const p = points[items[0].dataIndex];
+                return `${p.label}${p.load != null ? ` · ${fmt(p.load, 1)} kg` : ''}`;
+              },
+              label: (c) => `${c.dataset.label}: ${fmt(c.parsed.y, 3)} m/s`,
+            },
+          },
+        },
+      }}
+    />
+  );
+}

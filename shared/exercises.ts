@@ -1,7 +1,7 @@
 /**
  * Configuración por ejercicio. Cada ejercicio usa EXCLUSIVAMENTE su variable de velocidad:
- *  - Sentadilla profunda y press de banca: VMP (velocidad media propulsiva).
- *  - Remo tumbado: VMAX (velocidad máxima).
+ *  - Sentadilla profunda y press de banca: VMP (velocidad media propulsiva). Etiqueta T-Force «Vel. Media Fase Propulsiva (m/s)».
+ *  - Remo tumbado: VMAX (velocidad máxima). Etiqueta T-Force «Vel. Máxima (m/s)».
  */
 export type ExerciseKey = 'squat' | 'bench' | 'row';
 export type VelocityVariable = 'VMP' | 'VMAX';
@@ -15,14 +15,14 @@ export interface ExerciseConfig {
   velocityName: string;
   /** V1RM por defecto (m/s). null = sin valor por defecto validado. */
   defaultV1rm: number | null;
-  /** Fuente mostrada bajo el campo V1RM (modelo lineal) o 1RM medido (modelo polinómico). */
+  /** Fuente mostrada bajo el campo V1RM (modelo lineal) o el 1RM medido (ecuación fija del remo). */
   v1rmSource: string;
   /**
-   * Modelo de la curva carga-velocidad individual:
-   *  - 'linear': V = a + b·Carga; 1RM estimado con la V1RM.
-   *  - 'poly2':  V = c0 + c1·%1RM + c2·%1RM², con 1RM medido (Espinosa-Retamal et al., 2026).
+   * Cálculo de la curva (documentado en shared/calc.ts; nunca se reutiliza entre ejercicios):
+   *  - 'linear':    sentadilla y press de banca · VMP. Recta individual V = a + b·Carga; 1RM estimado con la V1RM.
+   *  - 'row-fixed': remo tumbado · VMAX. Ecuación fija PV = f(%1RM) con el 1RM medido; sin regresión individual.
    */
-  model: 'linear' | 'poly2';
+  model: 'linear' | 'row-fixed';
 }
 
 export const EXERCISE_KEYS: ExerciseKey[] = ['squat', 'bench', 'row'];
@@ -59,8 +59,8 @@ export const EXERCISES: Record<ExerciseKey, ExerciseConfig> = {
     velocityName: 'velocidad máxima (VMAX)',
     defaultV1rm: null,
     v1rmSource:
-      'Método de Espinosa-Retamal, …, González-Badillo y Rodríguez-Rosell (2026, J Funct Morphol Kinesiol 11:429): relación individual %1RM–VMAX ajustada con un polinomio de 2.º grado y 1RM determinado directamente (carga más alta levantada con recorrido completo). Incluye la repetición del 1RM como un par más de la tabla.',
-    model: 'poly2',
+      'Ecuación fija del remo tumbado: VMAX = 0,00016693·%1RM² − 0,04524761·%1RM + 3,60940856, válida entre el 0 y el 100 % 1RM (Rodríguez-Rosell, Romero, Osuna y Jiménez, 2026, pendiente de publicación). Introduce el 1RM medido para pasar de %1RM a kg.',
+    model: 'row-fixed',
   },
 };
 

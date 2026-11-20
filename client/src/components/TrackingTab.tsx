@@ -5,7 +5,7 @@ import type { ExerciseConfig } from '../../../shared/exercises.ts';
 import type { SessionRow, TestState } from '../pages/ExercisePage.tsx';
 import { computeTest } from '../model.ts';
 import { effortIndex, velocityLossPercent } from '../../../shared/calc.ts';
-import { TrackingChart, type TrackingPoint } from './charts.tsx';
+import { TrackingChart, V1V2Chart, type TrackingPoint } from './charts.tsx';
 
 /** Por encima de este Índice de Esfuerzo la fila se marca en rojo. */
 const EFFORT_INDEX_ALERT = 20;
@@ -28,10 +28,10 @@ export function TrackingTab(props: {
 
   const rows: (TrackingPoint & { vl: number | null; ei: number | null; slowInvalid: boolean })[] = sessions.map((s, i) => {
     const load = parseNum(s.load);
-    const vel = parseNum(s.vel);
-    const slow = parseNum(s.slow);
+    const vel = parseNum(s.v1);
+    const slow = parseNum(s.v2);
     const ref = preCalc.velocityAt(load);
-    // Diferencia = velocidad 1.ª repetición − velocidad de referencia del pre-test para esa carga.
+    // Diferencia = V1 (rep. más rápida) − velocidad de referencia del pre-test para esa carga.
     const diff = ref != null && vel != null && vel > 0 ? vel - ref : null;
     return {
       label: s.label.trim() || `Sesión ${i + 1}`,
@@ -50,11 +50,11 @@ export function TrackingTab(props: {
   async function addRow() {
     const label = `Sesión ${sessions.length + 1}`;
     const s = await api.addSession(athleteId, label);
-    update((r) => [...r, { id: s.id, label, load: '', vel: '', slow: '' }]);
+    update((r) => [...r, { id: s.id, label, load: '', v1: '', v2: '', source: 'manual' }]);
     setFocusId(s.id);
   }
 
-  function edit(id: number, field: 'label' | 'load' | 'vel' | 'slow', value: string) {
+  function edit(id: number, field: 'label' | 'load' | 'v1' | 'v2', value: string) {
     update((r) => r.map((s) => (s.id === id ? { ...s, [field]: value } : s)));
     api.saveSession(
       athleteId,
@@ -63,9 +63,9 @@ export function TrackingTab(props: {
         ? { label_or_date: value }
         : field === 'load'
           ? { load_kg: parseNum(value) }
-          : field === 'vel'
-            ? { first_rep_velocity_ms: parseNum(value) }
-            : { slowest_rep_velocity_ms: parseNum(value) },
+          : field === 'v1'
+            ? { v1_ms: parseNum(value) }
+            : { v2_ms: parseNum(value) },
     );
   }
 
@@ -84,8 +84,8 @@ export function TrackingTab(props: {
         </div>
       ) : (
         <div className="warn">
-          {ex.model === 'poly2'
-            ? 'No hay una curva de pre-test válida (se necesitan al menos 3 cargas distintas y una curva decreciente).'
+          {ex.model === 'row-fixed'
+            ? 'Falta el 1RM medido del pre-test: sin él no se puede pasar de kg a %1RM en la ecuación del remo.'
             : 'No hay una curva de pre-test válida (se necesitan al menos 2 cargas distintas y pendiente negativa).'}{' '}
           Introduce los datos del pre-test para calcular la velocidad de referencia y las diferencias.
         </div>
@@ -101,8 +101,8 @@ export function TrackingTab(props: {
           noCurve
         )}
         <div className="note">
-          Diferencia = {vt} de la 1.ª repetición de la sesión − {vt} de referencia del pre-test para esa misma carga. Valores positivos: la
-          carga se mueve más rápido que en la referencia inicial.
+          Diferencia = V1 ({vt} de la repetición más rápida de la serie principal) − {vt} de referencia del pre-test para esa misma carga.
+          Valores positivos: la carga se mueve más rápido que en la referencia inicial.
         </div>
       </div>
 
@@ -116,8 +116,20 @@ export function TrackingTab(props: {
           noCurve
         )}
         <div className="note">
-          Diferencia relativa (%) = ({vt} de la 1.ª repetición − {vt} de referencia del pre-test) / {vt} de referencia del pre-test · 100.
+          Diferencia relativa (%) = (V1 − {vt} de referencia del pre-test) / {vt} de referencia del pre-test · 100.
         </div>
+      </div>
+
+      <div className="card">
+        <h4>Evolución de V1 y V2 ({vt})</h4>
+        {sessions.length ? (
+          <div className="chartbox">
+            <V1V2Chart points={rows.map((r, i) => ({ label: r.label, load: r.load, v1: r.vel, v2: parseNum(sessions[i].v2) }))} vt={vt} />
+          </div>
+        ) : (
+          <div className="empty" style={{ padding: 18 }}>El gráfico aparecerá cuando haya sesiones registradas.</div>
+        )}
+        <div className="note">Cada punto es una sesión, en orden de registro; en la etiqueta se ve la fecha y la carga principal.</div>
       </div>
 
       <div className="card">
@@ -128,8 +140,8 @@ export function TrackingTab(props: {
               <tr>
                 <th>Fecha / sesión</th>
                 <th>Carga absoluta (kg)</th>
-                <th>{vt} 1.ª rep. (m/s)</th>
-                <th>{vt} última rep. (m/s)</th>
+                <th>V1 · {vt} rep. más rápida (m/s)</th>
+                <th>V2 · {vt} última rep. (m/s)</th>
                 <th>Pérdida de velocidad (%)</th>
                 <th>Índice de esfuerzo</th>
                 <th>Diferencia respecto al pre-test (%)</th>
@@ -160,6 +172,7 @@ export function TrackingTab(props: {
                           placeholder="dd/mm/aaaa o Sesión n"
                           onChange={(e) => edit(s.id, 'label', e.target.value)}
                         />
+                        {s.source === 'tforce' && <span className="src-tag" title="Importada de T-Force">T-Force</span>}
                       </td>
                       <td>
                         <input
@@ -181,21 +194,21 @@ export function TrackingTab(props: {
                         <input
                           type="text"
                           inputMode="decimal"
-                          aria-label={`${vt} 1.ª repetición (m/s) fila ${i + 1}`}
-                          className={isInvalidNum(s.vel) ? 'invalid' : ''}
-                          value={s.vel}
-                          onChange={(e) => edit(s.id, 'vel', e.target.value)}
+                          aria-label={`V1 ${vt} repetición más rápida (m/s) fila ${i + 1}`}
+                          className={isInvalidNum(s.v1) ? 'invalid' : ''}
+                          value={s.v1}
+                          onChange={(e) => edit(s.id, 'v1', e.target.value)}
                         />
                       </td>
                       <td>
                         <input
                           type="text"
                           inputMode="decimal"
-                          aria-label={`${vt} última repetición (m/s) fila ${i + 1}`}
-                          title={r.slowInvalid ? 'La última repetición no puede ser más rápida que la 1.ª repetición' : undefined}
-                          className={isInvalidNum(s.slow) || r.slowInvalid ? 'invalid' : ''}
-                          value={s.slow}
-                          onChange={(e) => edit(s.id, 'slow', e.target.value)}
+                          aria-label={`V2 ${vt} última repetición (m/s) fila ${i + 1}`}
+                          title={r.slowInvalid ? 'V2 (última repetición) no puede ser mayor que V1 (repetición más rápida)' : undefined}
+                          className={isInvalidNum(s.v2) || r.slowInvalid ? 'invalid' : ''}
+                          value={s.v2}
+                          onChange={(e) => edit(s.id, 'v2', e.target.value)}
                         />
                       </td>
                       <td className="num">{r.vl != null ? `${fmt(r.vl, 1)} %` : '—'}</td>
@@ -222,7 +235,8 @@ export function TrackingTab(props: {
           <button className="btn ghost" onClick={addRow}>+ Añadir sesión</button>
         </div>
         <div className="note">
-          Pérdida de velocidad (%) = ({vt} 1.ª rep. − {vt} última rep.) / {vt} 1.ª rep. · 100. Índice de esfuerzo = {vt} 1.ª rep. (m/s) ×
+          V1 = {vt} de la repetición más rápida y V2 = {vt} de la última repetición (orden real) de la primera de las tres series
+          principales. Pérdida de velocidad (%) = (V1 − V2) / V1 · 100. Índice de esfuerzo = V1 (m/s) ×
           pérdida de velocidad (%); las filas con un índice superior a {EFFORT_INDEX_ALERT} se marcan en rojo. Rodríguez-Rosell D et al.
           (2018). Effort Index as a Novel Variable for Monitoring the Level of Effort During Resistance Exercises. J Strength Cond Res
           32(8):2139-2153.

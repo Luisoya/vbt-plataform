@@ -21,7 +21,8 @@ export function TestTab(props: {
   const label = test === 'pre' ? 'Pre-test' : 'Post-test';
   const [focusId, setFocusId] = useState<number | null>(null);
 
-  const poly = ex.model === 'poly2';
+  // Remo tumbado: ecuación fija con 1RM medido (sin regresión individual).
+  const rowFixed = ex.model === 'row-fixed';
 
   // Cálculo exclusivamente con los datos de ESTE test.
   const calc = useMemo(() => computeTest(ex, state), [ex, state]);
@@ -67,6 +68,7 @@ export function TestTab(props: {
     <div className="two">
       <div className="card">
         <h4>Datos del {label}</h4>
+        <SourceNote state={state} />
         <div className="tablewrap">
           <table>
             <thead>
@@ -81,7 +83,9 @@ export function TestTab(props: {
               {state.points.length === 0 ? (
                 <tr>
                   <td colSpan={4} className="empty" style={{ padding: 18 }}>
-                    Sin datos. Añade al menos 2 pares (recomendado ≥ 4).
+                    {rowFixed
+                      ? 'Sin datos. En el remo los pares se muestran sobre la ecuación fija; no se calcula ninguna regresión con ellos.'
+                      : 'Sin datos. Añade al menos 2 pares (recomendado ≥ 4).'}
                   </td>
                 </tr>
               ) : (
@@ -128,7 +132,7 @@ export function TestTab(props: {
         <div style={{ marginTop: 10 }}>
           <button className="btn ghost" onClick={addRow}>+ Añadir par carga-velocidad</button>
         </div>
-        {poly ? (
+        {rowFixed ? (
           <label className="v1rm">
             1RM medido:
             <span className="unit">
@@ -171,7 +175,7 @@ export function TestTab(props: {
         </div>
 
         <div className="card">
-          <h4>Tabla de porcentajes 50–80 % 1RM</h4>
+          <h4>Tabla de intensidades 40–80 % 1RM</h4>
           {table.length > 0 ? (
             <div className="tablewrap">
               <table>
@@ -195,8 +199,8 @@ export function TestTab(props: {
             </div>
           ) : (
             <div className="empty" style={{ padding: 18 }}>
-              {poly
-                ? 'La tabla aparecerá cuando la curva sea válida y se haya introducido el 1RM medido.'
+              {rowFixed
+                ? 'La tabla aparecerá cuando se introduzca el 1RM medido.'
                 : `La tabla aparecerá cuando la curva y la velocidad en el 1RM (${vt}) sean válidas.`}
             </div>
           )}
@@ -245,4 +249,24 @@ export function TestTab(props: {
       </div>
     </div>
   );
+}
+
+/** Procedencia del test: manual, importado de T-Force o transferido del Post-test del ciclo anterior. */
+function SourceNote({ state }: { state: TestState }) {
+  const d = state.sourceDetail as Record<string, unknown> | null;
+  if (state.source === 'transfer')
+    return (
+      <div className="note" style={{ marginTop: -6, marginBottom: 10 }}>
+        <span className="src-tag" style={{ marginLeft: 0 }}>Transferido</span> Procede del Post-test del Ciclo {String(d?.from_cycle_number ?? '?')} de esta
+        temporada. Si lo editas, pasa a ser un Pre-test propio y ya no se actualiza automáticamente.
+      </div>
+    );
+  if (state.source === 'tforce')
+    return (
+      <div className="note" style={{ marginTop: -6, marginBottom: 10 }}>
+        <span className="src-tag" style={{ marginLeft: 0 }}>T-Force</span> Importado de la sesión del {String(d?.date ?? '').split('-').reverse().join('/')}: una velocidad
+        por carga (la mejor repetición).
+      </div>
+    );
+  return null;
 }

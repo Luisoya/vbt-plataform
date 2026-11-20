@@ -1,23 +1,25 @@
 /**
  * Cálculo de un test según el modelo del ejercicio:
  *  - 'linear' (sentadilla, press de banca · VMP): V = a + b·Carga; 1RM estimado con la V1RM.
- *  - 'poly2'  (remo tumbado · VMAX): V = c0 + c1·%1RM + c2·%1RM², con 1RM medido.
+ *  - 'row-fixed' (remo tumbado · VMAX): ecuación fija PV = f(%1RM) con el 1RM medido.
  * Toda la matemática vive en shared/calc.ts; aquí solo se prepara lo que muestra la interfaz.
  */
 import {
   estimateOneRM,
   isValidCurve,
-  isValidPolyCurve,
   linearFit,
   percentTable,
-  polyAt,
-  polyFit2,
-  polyPercentCoefficients,
-  polyPercentTable,
-  polyTestWarnings,
+  linearStatusReference,
+  rowPercentTable,
+  rowStatusReference,
+  rowVelocityAtPercent,
+  ROW_EQUATION,
+  ROW_MIN_VELOCITY,
   testWarnings,
+  validPoints,
   velocityAtLoad,
   type PercentRow,
+  type StatusReference,
   type ValidPoint,
 } from '../../shared/calc.ts';
 import type { ExerciseConfig } from '../../shared/exercises.ts';
@@ -36,6 +38,8 @@ export interface ChartCurve {
   marker: { x: number; y: number; label: string } | null;
 }
 
+export type ReferenceResult = StatusReference;
+
 export interface TestComputation {
   ok: boolean;
   equation: string | null;
@@ -48,6 +52,11 @@ export interface TestComputation {
   validCurve: boolean;
   /** Velocidad de la curva para una carga (null si la curva no es válida o la carga no es válida). */
   velocityAt: (load: number | null) => number | null;
+  /**
+   * Referencia para «Estado del deportista»: no extrapola. Sentadilla/banca: solo dentro del rango
+   * de cargas del test; remo: solo entre 0 y 100 % 1RM.
+   */
+  statusReference: (load: number | null) => ReferenceResult;
 }
 
 function signed(x: number, d: number) {
@@ -116,76 +125,60 @@ function computeLinear(ex: ExerciseConfig, input: TestInput): TestComputation {
     },
     validCurve: valid,
     velocityAt: (load) => (valid && load != null && load > 0 ? velocityAtLoad(fit, load) : null),
+    statusReference: (load) => linearStatusReference(fit, load),
   };
 }
 
-/* ---------- Modelo polinómico de 2.º grado con 1RM medido (remo tumbado) ---------- */
-function polyWarning(w: ReturnType<typeof polyTestWarnings>[number], ex: ExerciseConfig): string {
+/* ---------- Remo tumbado: ecuación fija con 1RM medido (sin regresión individual) ---------- */
+function computeRow(ex: ExerciseConfig, input: TestInput): TestComputation {
   const vt = ex.velocityVariable;
-  switch (w) {
-    case 'insufficient-points':
-      return 'Introduce al menos 3 pares carga-velocidad válidos para ajustar el polinomio de 2.º grado.';
-    case 'few-distinct-loads':
-      return 'Se necesitan al menos 3 cargas distintas para ajustar el polinomio de 2.º grado.';
-    case 'few-points':
-      return 'Hay menos de 4 cargas: estimación poco robusta.';
-    case 'non-decreasing':
-      return `La curva no es decreciente en todo el rango de cargas: la ${vt} debe disminuir al aumentar la carga. Revisa los datos. No se genera la tabla ni se usa como referencia.`;
-    case 'missing-one-rm':
-      return 'Introduce el 1RM medido (kg) para expresar la ecuación en %1RM y generar la tabla de porcentajes.';
-    case 'load-above-one-rm':
-      return 'Hay cargas superiores al 1RM medido. Revisa el 1RM o los datos.';
-  }
-}
-
-function computePoly(ex: ExerciseConfig, input: TestInput): TestComputation {
-  const vt = ex.velocityVariable;
-  const fit = polyFit2(toPoints(input));
+  const pts = validPoints(toPoints(input));
   const oneRMraw = parseNum(input.oneRm);
   const oneRM = oneRMraw != null && oneRMraw > 0 ? oneRMraw : null;
-  const valid = isValidPolyCurve(fit, oneRM);
+  const { c0, c1, c2 } = ROW_EQUATION;
 
-  let equation: string | null = null;
-  let line: ChartCurve['line'] = null;
-  let marker: ChartCurve['marker'] = null;
-  if (fit.ok) {
-    if (oneRM != null) {
-      const k = polyPercentCoefficients(fit, oneRM);
-      equation = `${vt} = ${fmt(k.c0, 4)} ${signed(k.c1, 5)} · %1RM ${signed(k.c2, 7)} · %1RM²`;
-    } else {
-      equation = `${vt} = ${fmt(fit.a, 4)} ${signed(fit.b, 5)} · Carga ${signed(fit.c, 7)} · Carga² (kg)`;
-    }
-    // Curva dibujada en el rango medido (de la carga mínima al 1RM medido o la carga máxima).
-    const x0 = fit.minLoad;
-    const x1 = Math.max(fit.maxLoad, oneRM ?? 0);
-    const N = 60;
-    line = Array.from({ length: N + 1 }, (_, i) => {
-      const x = x0 + ((x1 - x0) * i) / N;
-      return { x, y: polyAt(fit, x) };
-    });
-    if (oneRM != null) marker = { x: oneRM, y: polyAt(fit, oneRM), label: '1RM medido' };
+  const warnings: string[] = [];
+  if (oneRM == null)
+    warnings.push('Introduce el 1RM medido (kg) para convertir %1RM en kg, dibujar la curva y generar la tabla de intensidades.');
+  else {
+    if (pts.some((p) => p.load > oneRM)) warnings.push('Hay cargas superiores al 1RM medido. Revisa el 1RM o los datos.');
   }
 
+  let line: ChartCurve['line'] = null;
+  let marker: ChartCurve['marker'] = null;
+  if (oneRM != null) {
+    // Curva de la ecuación en kg dentro de su rango válido (0 < %1RM ≤ 100). No se extrapola.
+    const N = 60;
+    line = Array.from({ length: N }, (_, i) => {
+      const pct = (100 * (i + 1)) / N;
+      return { x: (pct / 100) * oneRM, y: rowVelocityAtPercent(pct) as number };
+    });
+    marker = { x: oneRM, y: ROW_MIN_VELOCITY, label: '1RM medido' };
+  }
+
+  const reference = (load: number | null): ReferenceResult => rowStatusReference(load, oneRM);
+
   return {
-    ok: fit.ok,
-    equation,
-    r2: fit.ok ? fit.r2 : null,
-    stats: fit.ok
-      ? [
-          { k: 'R²', v: fmt(fit.r2, 4) },
-          { k: 'Nº de pares', v: String(fit.n) },
-          { k: `${vt} en el 1RM (curva)`, v: oneRM != null ? `${fmt(polyAt(fit, oneRM), 2)} m/s` : '—' },
-          { k: '1RM medido', v: oneRM != null ? `${fmt(oneRM, 1)} kg` : '—' },
-        ]
-      : [],
-    warnings: polyTestWarnings(fit, oneRM).map((w) => polyWarning(w, ex)),
-    table: polyPercentTable(fit, oneRM),
-    chart: { points: fit.points, line, lineLabel: 'curva polinómica (2.º grado)', marker },
-    validCurve: valid,
-    velocityAt: (load) => (valid && load != null && load > 0 ? polyAt(fit as Extract<typeof fit, { ok: true }>, load) : null),
+    ok: true,
+    equation: `${vt} = ${fmt(c2, 8)} · %1RM² ${signed(c1, 8)} · %1RM ${signed(c0, 8)}`,
+    r2: null,
+    stats: [
+      { k: 'Nº de pares', v: String(pts.length) },
+      { k: `${vt} en el 1RM (ecuación)`, v: `${fmt(ROW_MIN_VELOCITY, 4)} m/s` },
+      { k: '1RM medido', v: oneRM != null ? `${fmt(oneRM, 1)} kg` : '—' },
+    ],
+    warnings,
+    table: rowPercentTable(oneRM),
+    chart: { points: pts, line, lineLabel: 'ecuación del remo', marker },
+    validCurve: oneRM != null,
+    velocityAt: (load) => {
+      const r = reference(load);
+      return r.ok ? r.velocity : null;
+    },
+    statusReference: reference,
   };
 }
 
 export function computeTest(ex: ExerciseConfig, input: TestInput): TestComputation {
-  return ex.model === 'poly2' ? computePoly(ex, input) : computeLinear(ex, input);
+  return ex.model === 'row-fixed' ? computeRow(ex, input) : computeLinear(ex, input);
 }

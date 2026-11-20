@@ -1,11 +1,20 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
 import path from 'node:path';
+import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { DB } from './db.ts';
 import { EXERCISES, EXERCISE_KEYS, isExerciseKey, isTestKey, type ExerciseKey, type TestKey } from '../shared/exercises.ts';
+import { markManualEdit, syncTransferFrom, syncTransferInto } from './transfer.ts';
+import { confirmImport, ImportError, previewImport, refreshPreview, type Decisions } from './importer.ts';
+import { MAX_ZIP_BYTES, normName, ZipRejectedError } from './tforce.ts';
+import { exportCycle } from './export.ts';
 
 class HttpError extends Error {
-  constructor(public status: number, message: string) {
+  constructor(
+    public status: number,
+    message: string,
+    public extra?: Record<string, unknown>,
+  ) {
     super(message);
   }
 }
@@ -53,6 +62,7 @@ interface AthleteRow {
   cycle_id: number;
   exercise: ExerciseKey;
   name: string;
+  person_id: number;
 }
 
 export function createApp(db: DB) {
@@ -60,25 +70,38 @@ export function createApp(db: DB) {
   app.use(express.json());
 
   const q = {
-    cycles: db.prepare(
-      `SELECT c.id, c.name, c.created_at,
-              (SELECT COUNT(*) FROM athletes a WHERE a.cycle_id = c.id) AS athlete_count
-         FROM cycles c ORDER BY c.id`,
+    seasons: db.prepare(
+      `SELECT s.id, s.year, s.name, s.created_at, (SELECT COUNT(*) FROM cycles c WHERE c.season_id = s.id) AS cycle_count
+         FROM seasons s ORDER BY s.year`,
     ),
-    cycle: db.prepare('SELECT id, name, created_at FROM cycles WHERE id = ?'),
-    cycleCount: db.prepare('SELECT COUNT(*) AS c FROM cycles'),
-    insertCycle: db.prepare('INSERT INTO cycles (name, created_at) VALUES (?, ?)'),
+    season: db.prepare('SELECT id, year, name, created_at FROM seasons WHERE id = ?'),
+    cyclesOfSeason: db.prepare(
+      `SELECT c.id, c.name, c.number, c.created_at, c.season_id,
+              (SELECT COUNT(*) FROM athletes a WHERE a.cycle_id = c.id) AS athlete_count
+         FROM cycles c WHERE c.season_id = ? ORDER BY c.number`,
+    ),
+    allCycles: db.prepare(
+      `SELECT c.id, c.name, c.number, c.created_at, c.season_id,
+              (SELECT COUNT(*) FROM athletes a WHERE a.cycle_id = c.id) AS athlete_count
+         FROM cycles c JOIN seasons s ON s.id = c.season_id ORDER BY s.year, c.number`,
+    ),
+    cycle: db.prepare('SELECT id, name, number, created_at, season_id FROM cycles WHERE id = ?'),
+    nextCycleNumber: db.prepare('SELECT COALESCE(MAX(number), 0) + 1 AS n FROM cycles WHERE season_id = ?'),
+    insertCycle: db.prepare('INSERT INTO cycles (name, created_at, season_id, number) VALUES (?, ?, ?, ?)'),
     countsByExercise: db.prepare('SELECT exercise, COUNT(*) AS n FROM athletes WHERE cycle_id = ? GROUP BY exercise'),
     athletesOf: db.prepare('SELECT id, name FROM athletes WHERE cycle_id = ? AND exercise = ? ORDER BY id'),
-    insertAthlete: db.prepare('INSERT INTO athletes (cycle_id, exercise, name) VALUES (?, ?, ?)'),
+    insertAthlete: db.prepare('INSERT INTO athletes (cycle_id, exercise, name, person_id) VALUES (?, ?, ?, ?)'),
     insertParams: db.prepare('INSERT INTO test_params (athlete_id, test, v1rm_ms, one_rm_kg) VALUES (?, ?, ?, ?)'),
-    athlete: db.prepare('SELECT id, cycle_id, exercise, name FROM athletes WHERE id = ?'),
-    athleteScoped: db.prepare('SELECT id, cycle_id, exercise, name FROM athletes WHERE id = ? AND cycle_id = ? AND exercise = ?'),
+    athlete: db.prepare('SELECT id, cycle_id, exercise, name, person_id FROM athletes WHERE id = ?'),
+    athleteScoped: db.prepare('SELECT id, cycle_id, exercise, name, person_id FROM athletes WHERE id = ? AND cycle_id = ? AND exercise = ?'),
     deleteAthlete: db.prepare('DELETE FROM athletes WHERE id = ?'),
+    persons: db.prepare('SELECT id, name FROM persons ORDER BY name COLLATE NOCASE, id'),
+    person: db.prepare('SELECT id, name FROM persons WHERE id = ?'),
+    insertPerson: db.prepare('INSERT INTO persons (name, created_at) VALUES (?, ?)'),
     points: db.prepare(
-      'SELECT id, test, load_kg, velocity_ms, position FROM test_points WHERE athlete_id = ? ORDER BY position, id',
+      'SELECT id, test, load_kg, velocity_ms, position, source FROM test_points WHERE athlete_id = ? ORDER BY position, id',
     ),
-    point: db.prepare('SELECT id, test, load_kg, velocity_ms, position FROM test_points WHERE id = ? AND athlete_id = ?'),
+    point: db.prepare('SELECT id, test, load_kg, velocity_ms, position, source FROM test_points WHERE id = ? AND athlete_id = ?'),
     nextPointPos: db.prepare(
       'SELECT COALESCE(MAX(position), 0) + 1 AS p FROM test_points WHERE athlete_id = ? AND test = ?',
     ),
@@ -86,28 +109,37 @@ export function createApp(db: DB) {
       'INSERT INTO test_points (athlete_id, test, load_kg, velocity_ms, position) VALUES (?, ?, ?, ?, ?)',
     ),
     deletePoint: db.prepare('DELETE FROM test_points WHERE id = ? AND athlete_id = ?'),
-    params: db.prepare('SELECT test, v1rm_ms, one_rm_kg FROM test_params WHERE athlete_id = ?'),
+    params: db.prepare('SELECT test, v1rm_ms, one_rm_kg, source, source_detail FROM test_params WHERE athlete_id = ?'),
     param: db.prepare('SELECT v1rm_ms, one_rm_kg FROM test_params WHERE athlete_id = ? AND test = ?'),
     upsertParams: db.prepare(
       `INSERT INTO test_params (athlete_id, test, v1rm_ms, one_rm_kg) VALUES (?, ?, ?, ?)
        ON CONFLICT (athlete_id, test) DO UPDATE SET v1rm_ms = excluded.v1rm_ms, one_rm_kg = excluded.one_rm_kg`,
     ),
     sessions: db.prepare(
-      `SELECT id, label_or_date, load_kg, first_rep_velocity_ms, slowest_rep_velocity_ms, position
+      `SELECT id, label_or_date, load_kg, v1_ms, v2_ms, position, session_datetime, source
          FROM sessions WHERE athlete_id = ? ORDER BY position, id`,
     ),
     session: db.prepare(
-      'SELECT id, label_or_date, load_kg, first_rep_velocity_ms, slowest_rep_velocity_ms, position FROM sessions WHERE id = ? AND athlete_id = ?',
+      'SELECT id, label_or_date, load_kg, v1_ms, v2_ms, position, session_datetime, source FROM sessions WHERE id = ? AND athlete_id = ?',
     ),
     nextSessionPos: db.prepare('SELECT COALESCE(MAX(position), 0) + 1 AS p FROM sessions WHERE athlete_id = ?'),
     insertSession: db.prepare(
-      'INSERT INTO sessions (athlete_id, label_or_date, load_kg, first_rep_velocity_ms, slowest_rep_velocity_ms, position) VALUES (?, ?, ?, ?, ?, ?)',
+      'INSERT INTO sessions (athlete_id, label_or_date, load_kg, v1_ms, v2_ms, position) VALUES (?, ?, ?, ?, ?, ?)',
     ),
     deleteSession: db.prepare('DELETE FROM sessions WHERE id = ? AND athlete_id = ?'),
+    status: db.prepare(
+      'SELECT id, session_datetime, load_kg, best_velocity_ms, velocity_type FROM status_entries WHERE athlete_id = ? ORDER BY session_datetime, load_kg',
+    ),
   };
 
+  function requireSeason(id: number) {
+    const s = q.season.get(id) as { id: number; year: number; name: string; created_at: string } | undefined;
+    if (!s) throw new HttpError(404, 'Temporada no encontrada');
+    return s;
+  }
+
   function requireCycle(id: number) {
-    const c = q.cycle.get(id) as { id: number; name: string; created_at: string } | undefined;
+    const c = q.cycle.get(id) as { id: number; name: string; number: number; created_at: string; season_id: number } | undefined;
     if (!c) throw new HttpError(404, 'Ciclo no encontrado');
     return c;
   }
@@ -118,36 +150,124 @@ export function createApp(db: DB) {
     return a;
   }
 
-  function athleteDetail(a: AthleteRow) {
-    const pts = q.points.all(a.id) as Array<{ id: number; test: TestKey; load_kg: number | null; velocity_ms: number | null; position: number }>;
-    const params = q.params.all(a.id) as Array<{ test: TestKey; v1rm_ms: number | null; one_rm_kg: number | null }>;
-    const test = (t: TestKey) => ({
-      points: pts.filter((p) => p.test === t),
-      v1rm_ms: params.find((p) => p.test === t)?.v1rm_ms ?? null,
-      one_rm_kg: params.find((p) => p.test === t)?.one_rm_kg ?? null,
-    });
-    return { ...a, tests: { pre: test('pre'), post: test('post') }, sessions: q.sessions.all(a.id) };
+  function cycleDto(id: number) {
+    const c = requireCycle(id);
+    const season = requireSeason(c.season_id);
+    const rows = q.countsByExercise.all(c.id) as Array<{ exercise: ExerciseKey; n: number }>;
+    const counts = Object.fromEntries(EXERCISE_KEYS.map((k) => [k, rows.find((r) => r.exercise === k)?.n ?? 0]));
+    return { ...c, season, counts };
   }
+
+  function athleteDetail(a: AthleteRow) {
+    const pts = q.points.all(a.id) as Array<{ id: number; test: TestKey; load_kg: number | null; velocity_ms: number | null; position: number; source: string }>;
+    const params = q.params.all(a.id) as Array<{ test: TestKey; v1rm_ms: number | null; one_rm_kg: number | null; source: string; source_detail: string | null }>;
+    const test = (t: TestKey) => {
+      const p = params.find((x) => x.test === t);
+      return {
+        points: pts.filter((x) => x.test === t),
+        v1rm_ms: p?.v1rm_ms ?? null,
+        one_rm_kg: p?.one_rm_kg ?? null,
+        source: p?.source ?? 'manual',
+        source_detail: p?.source_detail ? JSON.parse(p.source_detail) : null,
+      };
+    };
+    return {
+      ...a,
+      tests: { pre: test('pre'), post: test('post') },
+      sessions: q.sessions.all(a.id),
+      status: q.status.all(a.id),
+    };
+  }
+
+  /** Tras editar a mano un test: procedencia «manual» y, si es el Post-test, propagación al ciclo siguiente. */
+  function afterTestEdit(athleteId: number, test: TestKey) {
+    markManualEdit(db, athleteId, test);
+    if (test === 'post') syncTransferFrom(db, athleteId);
+  }
+
+  /* ---------- Temporadas ---------- */
+  app.get('/api/seasons', (_req, res) => {
+    res.json(q.seasons.all());
+  });
+
+  app.post('/api/seasons', (req, res) => {
+    const y = optNumber(bodyOf(req), 'year');
+    const last = (db.prepare('SELECT MAX(year) AS y FROM seasons').get() as { y: number | null }).y;
+    const year = y ?? (last != null ? last + 1 : new Date().getFullYear());
+    if (!Number.isInteger(year) || year < 2000 || year > 2100) throw new HttpError(400, 'Año de temporada no válido');
+    if (db.prepare('SELECT 1 FROM seasons WHERE year = ?').get(year)) throw new HttpError(409, `La Temporada ${year} ya existe`);
+    const info = db.prepare('INSERT INTO seasons (year, name, created_at) VALUES (?, ?, ?)').run(year, `Temporada ${year}`, new Date().toISOString());
+    res.status(201).json(requireSeason(Number(info.lastInsertRowid)));
+  });
+
+  app.get('/api/seasons/:seasonId', (req, res) => {
+    const s = requireSeason(intParam(req.params.seasonId, 'seasonId'));
+    res.json({ ...s, cycles: q.cyclesOfSeason.all(s.id) });
+  });
+
+  /** Crear ciclo: numeración propia de cada temporada (1, 2, 3…). */
+  app.post('/api/seasons/:seasonId/cycles', (req, res) => {
+    const s = requireSeason(intParam(req.params.seasonId, 'seasonId'));
+    const id = db.transaction(() => {
+      const { n } = q.nextCycleNumber.get(s.id) as { n: number };
+      return Number(q.insertCycle.run(`Ciclo de entrenamiento ${n}`, new Date().toISOString(), s.id, n).lastInsertRowid);
+    })();
+    res.status(201).json(cycleDto(id));
+  });
 
   /* ---------- Ciclos ---------- */
   app.get('/api/cycles', (_req, res) => {
-    res.json(q.cycles.all());
-  });
-
-  app.post('/api/cycles', (_req, res) => {
-    const created = db.transaction(() => {
-      const { c } = q.cycleCount.get() as { c: number };
-      const info = q.insertCycle.run(`Ciclo de entrenamiento ${c + 1}`, new Date().toISOString());
-      return requireCycle(Number(info.lastInsertRowid));
-    })();
-    res.status(201).json(created);
+    res.json(q.allCycles.all());
   });
 
   app.get('/api/cycles/:cycleId', (req, res) => {
+    res.json(cycleDto(intParam(req.params.cycleId, 'cycleId')));
+  });
+
+  function deleteSummary(cycleId: number) {
+    const c = cycleDto(cycleId);
+    const n = (sql: string) => (db.prepare(sql).get(cycleId) as { n: number }).n;
+    const sub = 'SELECT id FROM athletes WHERE cycle_id = ?';
+    return {
+      cycle: { id: c.id, name: c.name, number: c.number },
+      season: c.season,
+      athletes: n('SELECT COUNT(*) AS n FROM athletes WHERE cycle_id = ?'),
+      records: {
+        test_points: n(`SELECT COUNT(*) AS n FROM test_points WHERE athlete_id IN (${sub})`),
+        sessions: n(`SELECT COUNT(*) AS n FROM sessions WHERE athlete_id IN (${sub})`),
+        status_entries: n(`SELECT COUNT(*) AS n FROM status_entries WHERE athlete_id IN (${sub})`),
+        imported_series: n(`SELECT COUNT(*) AS n FROM tforce_series WHERE athlete_id IN (${sub})`),
+      },
+    };
+  }
+
+  app.get('/api/cycles/:cycleId/delete-summary', (req, res) => {
+    res.json(deleteSummary(intParam(req.params.cycleId, 'cycleId')));
+  });
+
+  /** Borrado en cascada. Exige confirmar explícitamente el id del ciclo y de su temporada (sin acciones ambiguas). */
+  app.delete('/api/cycles/:cycleId', (req, res) => {
+    const id = intParam(req.params.cycleId, 'cycleId');
+    const c = requireCycle(id);
+    const b = bodyOf(req);
+    if (b.confirm_cycle_id !== c.id || b.confirm_season_id !== c.season_id)
+      throw new HttpError(400, 'Confirmación no válida: indica el ciclo y la temporada que se van a eliminar');
+    const summary = deleteSummary(id);
+    db.prepare('DELETE FROM cycles WHERE id = ?').run(id); // cascada: deportistas → puntos, parámetros, sesiones, estado y series
+    res.json({ deleted: summary });
+  });
+
+  app.get('/api/cycles/:cycleId/export', (req, res) => {
     const c = requireCycle(intParam(req.params.cycleId, 'cycleId'));
-    const rows = q.countsByExercise.all(c.id) as Array<{ exercise: ExerciseKey; n: number }>;
-    const counts = Object.fromEntries(EXERCISE_KEYS.map((k) => [k, rows.find((r) => r.exercise === k)?.n ?? 0]));
-    res.json({ ...c, counts });
+    const { fileName, data } = exportCycle(db, c.id);
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    res.send(Buffer.from(data));
+  });
+
+  /* ---------- Personas (identidad estable del deportista) ---------- */
+  app.get('/api/persons', (_req, res) => {
+    res.json(q.persons.all());
   });
 
   /* ---------- Deportistas (siempre dentro de un ciclo y un ejercicio) ---------- */
@@ -157,17 +277,38 @@ export function createApp(db: DB) {
     res.json(q.athletesOf.all(c.id, ex));
   });
 
+  /**
+   * Alta de un deportista en un ciclo y ejercicio: con `person_id` (persona existente) o con `name`.
+   * Si el nombre coincide con una persona existente y no se indica `new_person: true`, responde 409 con las
+   * candidatas para que el usuario confirme si es la misma persona (nunca se fusiona sin confirmación).
+   */
   app.post('/api/cycles/:cycleId/exercises/:exercise/athletes', (req, res) => {
     const c = requireCycle(intParam(req.params.cycleId, 'cycleId'));
     const ex = exerciseParam(req.params.exercise);
-    const name = (optString(bodyOf(req), 'name') ?? '').trim();
-    if (!name) throw new HttpError(400, 'El nombre es obligatorio');
+    const b = bodyOf(req);
+    const personId = optNumber(b, 'person_id');
+    let person: { id: number; name: string } | undefined;
+    if (personId != null) {
+      person = q.person.get(personId) as { id: number; name: string } | undefined;
+      if (!person) throw new HttpError(404, 'Persona no encontrada');
+    } else {
+      const name = (optString(b, 'name') ?? '').trim();
+      if (!name) throw new HttpError(400, 'El nombre es obligatorio');
+      if (b.new_person !== true) {
+        const candidates = (q.persons.all() as Array<{ id: number; name: string }>).filter((p) => normName(p.name) === normName(name));
+        if (candidates.length) throw new HttpError(409, 'Ya existe una persona con ese nombre', { candidates });
+      }
+      person = { id: Number(q.insertPerson.run(name, new Date().toISOString()).lastInsertRowid), name };
+    }
+    if (db.prepare('SELECT 1 FROM athletes WHERE cycle_id = ? AND exercise = ? AND person_id = ?').get(c.id, ex, person.id))
+      throw new HttpError(409, `${person.name} ya está en este ciclo y ejercicio`);
     const a = db.transaction(() => {
-      const info = q.insertAthlete.run(c.id, ex, name);
-      const id = Number(info.lastInsertRowid);
-      // Pre y post tienen V1RM independientes; valor por defecto según el ejercicio (null en remo tumbado).
+      const id = Number(q.insertAthlete.run(c.id, ex, person!.name, person!.id).lastInsertRowid);
+      // Pre y post tienen parámetros independientes; V1RM por defecto según el ejercicio (null en remo tumbado).
       q.insertParams.run(id, 'pre', EXERCISES[ex].defaultV1rm, null);
       q.insertParams.run(id, 'post', EXERCISES[ex].defaultV1rm, null);
+      // Transferencia automática desde el Post-test del ciclo anterior (misma temporada), si existe.
+      syncTransferInto(db, id);
       return requireAthlete(id);
     })();
     res.status(201).json(athleteDetail(a));
@@ -183,7 +324,7 @@ export function createApp(db: DB) {
 
   app.delete('/api/athletes/:athleteId', (req, res) => {
     const a = requireAthlete(intParam(req.params.athleteId, 'athleteId'));
-    q.deleteAthlete.run(a.id); // cascada: test_points, test_params y sessions
+    q.deleteAthlete.run(a.id); // cascada: puntos, parámetros, sesiones, estado y series importadas
     res.status(204).end();
   });
 
@@ -197,6 +338,7 @@ export function createApp(db: DB) {
     const p = db.transaction(() => {
       const { p: pos } = q.nextPointPos.get(a.id, test) as { p: number };
       const info = q.insertPoint.run(a.id, test, load, vel, pos);
+      afterTestEdit(a.id, test);
       return q.point.get(Number(info.lastInsertRowid), a.id);
     })();
     res.status(201).json(p);
@@ -205,24 +347,32 @@ export function createApp(db: DB) {
   app.patch('/api/athletes/:athleteId/points/:pointId', (req, res) => {
     const a = requireAthlete(intParam(req.params.athleteId, 'athleteId'));
     const id = intParam(req.params.pointId, 'pointId');
-    const cur = q.point.get(id, a.id) as { load_kg: number | null; velocity_ms: number | null } | undefined;
+    const cur = q.point.get(id, a.id) as { test: TestKey; load_kg: number | null; velocity_ms: number | null } | undefined;
     if (!cur) throw new HttpError(404, 'Punto no encontrado para este deportista');
     const b = bodyOf(req);
     const load = optNumber(b, 'load_kg');
     const vel = optNumber(b, 'velocity_ms');
-    db.prepare('UPDATE test_points SET load_kg = ?, velocity_ms = ? WHERE id = ? AND athlete_id = ?').run(
-      load === undefined ? cur.load_kg : load,
-      vel === undefined ? cur.velocity_ms : vel,
-      id,
-      a.id,
-    );
+    db.transaction(() => {
+      db.prepare("UPDATE test_points SET load_kg = ?, velocity_ms = ?, source = 'manual' WHERE id = ? AND athlete_id = ?").run(
+        load === undefined ? cur.load_kg : load,
+        vel === undefined ? cur.velocity_ms : vel,
+        id,
+        a.id,
+      );
+      afterTestEdit(a.id, cur.test);
+    })();
     res.json(q.point.get(id, a.id));
   });
 
   app.delete('/api/athletes/:athleteId/points/:pointId', (req, res) => {
     const a = requireAthlete(intParam(req.params.athleteId, 'athleteId'));
-    const info = q.deletePoint.run(intParam(req.params.pointId, 'pointId'), a.id);
-    if (info.changes === 0) throw new HttpError(404, 'Punto no encontrado para este deportista');
+    const id = intParam(req.params.pointId, 'pointId');
+    const cur = q.point.get(id, a.id) as { test: TestKey } | undefined;
+    if (!cur) throw new HttpError(404, 'Punto no encontrado para este deportista');
+    db.transaction(() => {
+      q.deletePoint.run(id, a.id);
+      afterTestEdit(a.id, cur.test);
+    })();
     res.status(204).end();
   });
 
@@ -241,21 +391,24 @@ export function createApp(db: DB) {
       v1rm_ms: v1rm === undefined ? cur.v1rm_ms : v1rm,
       one_rm_kg: oneRm === undefined ? cur.one_rm_kg : oneRm,
     };
-    q.upsertParams.run(a.id, test, next.v1rm_ms, next.one_rm_kg);
+    db.transaction(() => {
+      q.upsertParams.run(a.id, test, next.v1rm_ms, next.one_rm_kg);
+      afterTestEdit(a.id, test);
+    })();
     res.json({ test, ...next });
   });
 
-  /* ---------- Sesiones de seguimiento ---------- */
+  /* ---------- Sesiones de seguimiento (V1 = rep. más rápida, V2 = última rep. de la serie principal) ---------- */
   app.post('/api/athletes/:athleteId/sessions', (req, res) => {
     const a = requireAthlete(intParam(req.params.athleteId, 'athleteId'));
     const b = bodyOf(req);
     const label = optString(b, 'label_or_date') ?? '';
     const load = optNumber(b, 'load_kg') ?? null;
-    const vel = optNumber(b, 'first_rep_velocity_ms') ?? null;
-    const slow = optNumber(b, 'slowest_rep_velocity_ms') ?? null;
+    const v1 = optNumber(b, 'v1_ms') ?? null;
+    const v2 = optNumber(b, 'v2_ms') ?? null;
     const s = db.transaction(() => {
       const { p: pos } = q.nextSessionPos.get(a.id) as { p: number };
-      const info = q.insertSession.run(a.id, label, load, vel, slow, pos);
+      const info = q.insertSession.run(a.id, label, load, v1, v2, pos);
       return q.session.get(Number(info.lastInsertRowid), a.id);
     })();
     res.status(201).json(s);
@@ -265,46 +418,71 @@ export function createApp(db: DB) {
     const a = requireAthlete(intParam(req.params.athleteId, 'athleteId'));
     const id = intParam(req.params.sessionId, 'sessionId');
     const cur = q.session.get(id, a.id) as
-      | { label_or_date: string; load_kg: number | null; first_rep_velocity_ms: number | null; slowest_rep_velocity_ms: number | null }
+      | { label_or_date: string; load_kg: number | null; v1_ms: number | null; v2_ms: number | null }
       | undefined;
     if (!cur) throw new HttpError(404, 'Sesión no encontrada para este deportista');
     const b = bodyOf(req);
     const label = optString(b, 'label_or_date');
     const load = optNumber(b, 'load_kg');
-    const vel = optNumber(b, 'first_rep_velocity_ms');
-    const slow = optNumber(b, 'slowest_rep_velocity_ms');
-    db.prepare(
-      'UPDATE sessions SET label_or_date = ?, load_kg = ?, first_rep_velocity_ms = ?, slowest_rep_velocity_ms = ? WHERE id = ? AND athlete_id = ?',
-    ).run(
+    const v1 = optNumber(b, 'v1_ms');
+    const v2 = optNumber(b, 'v2_ms');
+    db.prepare('UPDATE sessions SET label_or_date = ?, load_kg = ?, v1_ms = ?, v2_ms = ? WHERE id = ? AND athlete_id = ?').run(
       label === undefined ? cur.label_or_date : label,
       load === undefined ? cur.load_kg : load,
-      vel === undefined ? cur.first_rep_velocity_ms : vel,
-      slow === undefined ? cur.slowest_rep_velocity_ms : slow,
+      v1 === undefined ? cur.v1_ms : v1,
+      v2 === undefined ? cur.v2_ms : v2,
       id,
       a.id,
     );
     res.json(q.session.get(id, a.id));
   });
 
-app.delete('/api/athletes/:athleteId/sessions/:sessionId', (req, res) => {
-  const a = requireAthlete(intParam(req.params.athleteId, 'athleteId'));
-  const info = q.deleteSession.run(intParam(req.params.sessionId, 'sessionId'), a.id);
-  if (info.changes === 0) throw new HttpError(404, 'Sesión no encontrada para este deportista');
-  res.status(204).end();
-});
+  app.delete('/api/athletes/:athleteId/sessions/:sessionId', (req, res) => {
+    const a = requireAthlete(intParam(req.params.athleteId, 'athleteId'));
+    const info = q.deleteSession.run(intParam(req.params.sessionId, 'sessionId'), a.id);
+    if (info.changes === 0) throw new HttpError(404, 'Sesión no encontrada para este deportista');
+    res.status(204).end();
+  });
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  /* ---------- Importación T-Force (único punto de entrada, desde la ficha del deportista) ---------- */
+  app.post(
+    '/api/athletes/:athleteId/tforce/preview',
+    express.raw({ type: ['application/zip', 'application/x-zip-compressed', 'application/octet-stream'], limit: MAX_ZIP_BYTES }),
+    (req, res) => {
+      const a = requireAthlete(intParam(req.params.athleteId, 'athleteId'));
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) throw new HttpError(400, 'Selecciona un archivo .zip');
+      res.json(previewImport(db, a.id, new Uint8Array(req.body)));
+    },
+  );
 
-app.use(express.static(path.join(__dirname, '..', 'dist')));
+  app.post('/api/athletes/:athleteId/tforce/preview/:token', (req, res) => {
+    const a = requireAthlete(intParam(req.params.athleteId, 'athleteId'));
+    res.json(refreshPreview(db, a.id, String(req.params.token), bodyOf(req) as Decisions));
+  });
 
-app.get('/*splat', (_req, res) => {
-  res.sendFile(path.join(__dirname, '..', 'dist', 'index.html'));
-});
+  app.post('/api/athletes/:athleteId/tforce/confirm/:token', (req, res) => {
+    const a = requireAthlete(intParam(req.params.athleteId, 'athleteId'));
+    res.json(confirmImport(db, a.id, String(req.params.token), bodyOf(req) as Decisions));
+  });
 
-app.use('/api', (_req, _res, next) => next(new HttpError(404, 'Ruta no encontrada')));
+  app.use('/api', (_req, _res, next) => next(new HttpError(404, 'Ruta no encontrada')));
+
+  /* ---------- Cliente compilado (producción) ---------- */
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const dist = path.join(here, '..', 'dist');
+  app.use(express.static(dist));
+  app.get('/*splat', (_req, res, next) => {
+    const index = path.join(dist, 'index.html');
+    if (!fs.existsSync(index)) return next(new HttpError(404, 'Cliente no compilado (ejecuta npm run build)'));
+    res.sendFile(index);
+  });
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-    if (err instanceof HttpError) return res.status(err.status).json({ error: err.message });
+    if (err instanceof HttpError) return res.status(err.status).json({ error: err.message, ...(err.extra ?? {}) });
+    if (err instanceof ImportError) return res.status(err.status).json({ error: err.message });
+    if (err instanceof ZipRejectedError) return res.status(400).json({ error: err.message });
+    if ((err as { type?: string })?.type === 'entity.too.large')
+      return res.status(413).json({ error: `El archivo supera el tamaño máximo (${MAX_ZIP_BYTES / 1024 / 1024} MB)` });
     if (err instanceof SyntaxError) return res.status(400).json({ error: 'JSON no válido' });
     console.error(err);
     res.status(500).json({ error: 'Error interno del servidor' });

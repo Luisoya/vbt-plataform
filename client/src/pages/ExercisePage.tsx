@@ -1,21 +1,25 @@
 import { useCallback, useEffect, useState, type Dispatch, type SetStateAction } from 'react';
 import { Link, Navigate, useNavigate, useParams } from 'react-router-dom';
-import { api, type AthleteDTO, type CycleDTO } from '../api.ts';
-import { Loading, NotFound, Shell, type Crumb } from '../App.tsx';
+import { api, ApiError, type AthleteDTO, type CycleDTO, type PersonDTO, type Source, type StatusEntryDTO } from '../api.ts';
+import { Loading, NotFound, Shell, cycleCrumbs, type Crumb } from '../App.tsx';
 import { exerciseFromSlug, type ExerciseConfig, type TestKey } from '../../../shared/exercises.ts';
 import { numToInput } from '../format.ts';
 import { TestTab } from '../components/TestTab.tsx';
 import { TrackingTab } from '../components/TrackingTab.tsx';
+import { StatusTab } from '../components/StatusTab.tsx';
+import { ImportDialog } from '../components/ImportDialog.tsx';
 
 /* ---------- Estado editable de un deportista (texto tal como se escribe) ---------- */
 export interface PointRow { id: number; load: string; vel: string }
-export interface TestState { points: PointRow[]; v1rm: string; oneRm: string }
-export interface SessionRow { id: number; label: string; load: string; vel: string; slow: string }
+export interface TestState { points: PointRow[]; v1rm: string; oneRm: string; source: Source; sourceDetail: Record<string, unknown> | null }
+/** Seguimiento: v1 = rep. más rápida de la serie principal; v2 = última rep. (orden real). */
+export interface SessionRow { id: number; label: string; load: string; v1: string; v2: string; source: Source }
 export interface AthleteState {
   id: number;
   name: string;
   tests: Record<TestKey, TestState>;
   sessions: SessionRow[];
+  status: StatusEntryDTO[];
 }
 
 function toState(d: AthleteDTO): AthleteState {
@@ -23,6 +27,8 @@ function toState(d: AthleteDTO): AthleteState {
     points: d.tests[k].points.map((p) => ({ id: p.id, load: numToInput(p.load_kg), vel: numToInput(p.velocity_ms) })),
     v1rm: numToInput(d.tests[k].v1rm_ms),
     oneRm: numToInput(d.tests[k].one_rm_kg),
+    source: d.tests[k].source,
+    sourceDetail: d.tests[k].source_detail,
   });
   return {
     id: d.id,
@@ -32,16 +38,19 @@ function toState(d: AthleteDTO): AthleteState {
       id: s.id,
       label: s.label_or_date,
       load: numToInput(s.load_kg),
-      vel: numToInput(s.first_rep_velocity_ms),
-      slow: numToInput(s.slowest_rep_velocity_ms),
+      v1: numToInput(s.v1_ms),
+      v2: numToInput(s.v2_ms),
+      source: s.source,
     })),
+    status: d.status,
   };
 }
 
 export const TABS = [
   { slug: 'pre-test', label: 'Pre-test' },
-  { slug: 'post-test', label: 'Post-test' },
   { slug: 'seguimiento', label: 'Seguimiento del entrenamiento' },
+  { slug: 'estado', label: 'Estado del deportista' },
+  { slug: 'post-test', label: 'Post-test' },
 ] as const;
 
 export function ExercisePage() {
@@ -56,10 +65,13 @@ export function ExercisePage() {
   const [athletes, setAthletes] = useState<{ id: number; name: string }[] | undefined>(undefined);
   const [newName, setNewName] = useState('');
   const [adding, setAdding] = useState(false);
+  const [persons, setPersons] = useState<PersonDTO[]>([]);
+  const [reloadKey, setReloadKey] = useState(0);
 
   const loadList = useCallback(async () => {
     if (!ex) return;
     setAthletes(await api.athletes(cycleId, ex.key));
+    api.persons().then(setPersons).catch(() => setPersons([]));
   }, [cycleId, ex]);
 
   useEffect(() => {
@@ -91,10 +103,30 @@ export function ExercisePage() {
     if (!name || adding || !ex || !cycle) return;
     setAdding(true);
     try {
-      const a = await api.createAthlete(cycle.id, ex.key, name);
+      let a: AthleteDTO | null = null;
+      try {
+        a = await api.createAthlete(cycle.id, ex.key, { name });
+      } catch (e) {
+        if (!(e instanceof ApiError) || e.status !== 409) throw e;
+        const candidates = (e.body.candidates as PersonDTO[] | undefined) ?? [];
+        if (!candidates.length) return window.alert(e.message);
+        // Nunca se fusiona sin confirmación: se pregunta si es la misma persona.
+        for (const c of candidates) {
+          if (window.confirm(`Ya existe una persona llamada «${c.name}».\n\n¿Es la misma persona? (Aceptar = sí, usar su identidad para enlazar su historial)`)) {
+            a = await api.createAthlete(cycle.id, ex.key, { person_id: c.id });
+            break;
+          }
+        }
+        if (!a) {
+          if (!window.confirm(`¿Crear una persona NUEVA llamada «${name}», distinta de la ya registrada?`)) return;
+          a = await api.createAthlete(cycle.id, ex.key, { name, new_person: true });
+        }
+      }
       setNewName('');
       await loadList();
       navigate(`${base}/${a.id}/pre-test`);
+    } catch (e) {
+      window.alert(`No se pudo añadir el deportista: ${(e as Error).message}`);
     } finally {
       setAdding(false);
     }
@@ -107,10 +139,7 @@ export function ExercisePage() {
     navigate(base, { replace: true });
   }
 
-  const crumbs: Crumb[] = [
-    { label: cycle.name, to: `/ciclo/${cycle.id}` },
-    { label: ex.name, to: base },
-  ];
+  const crumbs: Crumb[] = [...cycleCrumbs(cycle, true), { label: ex.name, to: base }];
   if (current && tab) crumbs.push({ label: current.name, to: `${base}/${current.id}/pre-test` }, { label: tab.label });
 
   return (
@@ -144,11 +173,17 @@ export function ExercisePage() {
         >
           <input
             type="text"
+            list="persons-list"
             value={newName}
             onChange={(e) => setNewName(e.target.value)}
             placeholder="Nombre del deportista"
             aria-label="Nombre del deportista"
           />
+          <datalist id="persons-list">
+            {persons.filter((p) => !athletes.some((a) => a.name === p.name)).map((p) => (
+              <option key={p.id} value={p.name} />
+            ))}
+          </datalist>
           <button className="btn ghost" type="submit" disabled={!newName.trim() || adding}>
             + Añadir deportista
           </button>
@@ -157,13 +192,17 @@ export function ExercisePage() {
 
       {current && tab ? (
         <AthleteView
-          key={current.id}
+          key={`${current.id}-${reloadKey}`}
           cycleId={cycle.id}
           ex={ex}
           athleteId={current.id}
           tabSlug={tab.slug}
           base={`${base}/${current.id}`}
           onDelete={() => deleteAthlete(current.id, current.name)}
+          onImported={() => {
+            void loadList();
+            setReloadKey((k) => k + 1);
+          }}
         />
       ) : (
         <div className="card empty">Todavía no hay deportistas en este ejercicio. Añade el primero con el control superior.</div>
@@ -179,9 +218,11 @@ function AthleteView(props: {
   tabSlug: (typeof TABS)[number]['slug'];
   base: string;
   onDelete: () => void;
+  onImported: () => void;
 }) {
-  const { cycleId, ex, athleteId, tabSlug, base, onDelete } = props;
+  const { cycleId, ex, athleteId, tabSlug, base, onDelete, onImported } = props;
   const [state, setState] = useState<AthleteState | null | undefined>(undefined);
+  const [importing, setImporting] = useState(false);
 
   useEffect(() => {
     api
@@ -208,13 +249,27 @@ function AthleteView(props: {
             </Link>
           ))}
         </div>
-        <button className="btn danger" onClick={onDelete}>Eliminar deportista</button>
+        <button className="btn red" onClick={() => setImporting(true)} style={{ marginLeft: 'auto' }}>
+          IMPORTAR SESIÓN T-FORCE
+        </button>
+        <button className="btn danger" onClick={onDelete} style={{ marginLeft: 0 }}>Eliminar deportista</button>
       </div>
+      {importing && (
+        <ImportDialog
+          athleteId={athleteId}
+          personName={state.name}
+          onClose={(imported) => {
+            setImporting(false);
+            if (imported) onImported();
+          }}
+        />
+      )}
       {tabSlug === 'pre-test' && <TestTab key="pre" ex={ex} athleteId={athleteId} test="pre" state={state.tests.pre} update={setTest('pre')} />}
       {tabSlug === 'post-test' && <TestTab key="post" ex={ex} athleteId={athleteId} test="post" state={state.tests.post} update={setTest('post')} compareWith={state.tests.pre} />}
       {tabSlug === 'seguimiento' && (
         <TrackingTab ex={ex} athleteId={athleteId} pre={state.tests.pre} sessions={state.sessions} update={setSessions} />
       )}
+      {tabSlug === 'estado' && <StatusTab ex={ex} pre={state.tests.pre} entries={state.status} />}
     </>
   );
 }

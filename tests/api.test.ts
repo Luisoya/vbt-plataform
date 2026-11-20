@@ -15,7 +15,7 @@ beforeEach(() => {
 });
 
 async function addAthlete(cycleId: number, exercise: string, name: string) {
-  const r = await request(app).post(`/api/cycles/${cycleId}/exercises/${exercise}/athletes`).send({ name });
+  const r = await request(app).post(`/api/cycles/${cycleId}/exercises/${exercise}/athletes`).send({ name, new_person: true });
   expect(r.status).toBe(201);
   return r.body as { id: number; cycle_id: number; exercise: string; name: string };
 }
@@ -26,10 +26,10 @@ async function addPoint(athleteId: number, test: string, load_kg: number | null,
   return r.body as { id: number };
 }
 
-async function addSession(athleteId: number, label_or_date: string, load_kg: number, first_rep_velocity_ms: number) {
+async function addSession(athleteId: number, label_or_date: string, load_kg: number, v1_ms: number) {
   const r = await request(app)
     .post(`/api/athletes/${athleteId}/sessions`)
-    .send({ label_or_date, load_kg, first_rep_velocity_ms });
+    .send({ label_or_date, load_kg, v1_ms });
   expect(r.status).toBe(201);
   return r.body as { id: number };
 }
@@ -48,8 +48,8 @@ describe('Ciclos', () => {
   });
 
   it('crear nuevo ciclo numera automáticamente (3, 4…)', async () => {
-    const c3 = await request(app).post('/api/cycles');
-    const c4 = await request(app).post('/api/cycles');
+    const c3 = await request(app).post('/api/seasons/1/cycles');
+    const c4 = await request(app).post('/api/seasons/1/cycles');
     expect(c3.status).toBe(201);
     expect(c3.body.name).toBe('Ciclo de entrenamiento 3');
     expect(c4.body.name).toBe('Ciclo de entrenamiento 4');
@@ -115,51 +115,25 @@ describe('Deportistas, puntos, parámetros y sesiones', () => {
     await request(app).put(`/api/athletes/${a.id}/tests/pre/params`).send({ one_rm_kg: 'x' }).expect(400);
   });
 
-  it('migración: una BD antigua sin la columna one_rm_kg se actualiza al abrirla', () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vbt-mig-'));
-    const file = path.join(dir, 'old.db');
-    const old = openDb(file);
-    old.exec('ALTER TABLE test_params DROP COLUMN one_rm_kg');
-    old.close();
-    const db2 = openDb(file);
-    const cols = (db2.prepare('PRAGMA table_info(test_params)').all() as Array<{ name: string }>).map((c) => c.name);
-    expect(cols).toContain('one_rm_kg');
-    db2.close();
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-
   it('sesiones: crear, editar y borrar en orden de registro', async () => {
     const a = await addAthlete(1, 'bench', 'Ana');
     const s1 = await addSession(a.id, 'Sesión 1', 60, 0.8);
     await addSession(a.id, '2026-11-18', 65, 0.75);
-    await request(app).patch(`/api/athletes/${a.id}/sessions/${s1.id}`).send({ first_rep_velocity_ms: 0.82 }).expect(200);
+    await request(app).patch(`/api/athletes/${a.id}/sessions/${s1.id}`).send({ v1_ms: 0.82 }).expect(200);
     const d = await detail(1, 'bench', a.id);
     expect(d.sessions.map((s: { label_or_date: string }) => s.label_or_date)).toEqual(['Sesión 1', '2026-11-18']);
-    expect(d.sessions[0]).toMatchObject({ load_kg: 60, first_rep_velocity_ms: 0.82 });
+    expect(d.sessions[0]).toMatchObject({ load_kg: 60, v1_ms: 0.82 });
     await request(app).delete(`/api/athletes/${a.id}/sessions/${s1.id}`).expect(204);
     expect((await detail(1, 'bench', a.id)).sessions).toHaveLength(1);
   });
 
-  it('sesiones: guarda la velocidad de la repetición más lenta sin tocar el resto', async () => {
+  it('sesiones: guarda V2 (última repetición) sin tocar el resto', async () => {
     const a = await addAthlete(1, 'squat', 'Ana');
     const s = await addSession(a.id, 'Sesión 1', 80, 0.9);
-    expect((s as { slowest_rep_velocity_ms?: number | null }).slowest_rep_velocity_ms).toBeNull();
-    await request(app).patch(`/api/athletes/${a.id}/sessions/${s.id}`).send({ slowest_rep_velocity_ms: 0.72 }).expect(200);
+    expect((s as { v2_ms?: number | null }).v2_ms).toBeNull();
+    await request(app).patch(`/api/athletes/${a.id}/sessions/${s.id}`).send({ v2_ms: 0.72 }).expect(200);
     const d = await detail(1, 'squat', a.id);
-    expect(d.sessions[0]).toMatchObject({ load_kg: 80, first_rep_velocity_ms: 0.9, slowest_rep_velocity_ms: 0.72 });
-  });
-
-  it('migración: una BD antigua sin slowest_rep_velocity_ms se actualiza al abrirla', () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vbt-mig-'));
-    const file = path.join(dir, 'old.db');
-    const old = openDb(file);
-    old.exec('ALTER TABLE sessions DROP COLUMN slowest_rep_velocity_ms');
-    old.close();
-    const db2 = openDb(file);
-    const cols = (db2.prepare('PRAGMA table_info(sessions)').all() as Array<{ name: string }>).map((c) => c.name);
-    expect(cols).toContain('slowest_rep_velocity_ms');
-    db2.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+    expect(d.sessions[0]).toMatchObject({ load_kg: 80, v1_ms: 0.9, v2_ms: 0.72 });
   });
 
   it('validación: ejercicio, test, nombre y números no válidos → 400', async () => {
@@ -289,8 +263,8 @@ describe('Persistencia en disco', () => {
     const file = path.join(dir, 'vbt.db');
     const db1 = openDb(file);
     const app1 = createApp(db1);
-    await request(app1).post('/api/cycles').expect(201);
-    const a = (await request(app1).post('/api/cycles/3/exercises/row/athletes').send({ name: 'Eva' })).body;
+    await request(app1).post('/api/seasons/1/cycles').expect(201);
+    const a = (await request(app1).post('/api/cycles/3/exercises/row/athletes').send({ name: 'Eva', new_person: true })).body;
     await request(app1).post(`/api/athletes/${a.id}/tests/post/points`).send({ load_kg: 50, velocity_ms: 1.4 }).expect(201);
     await request(app1).put(`/api/athletes/${a.id}/tests/post/params`).send({ v1rm_ms: 0.6 }).expect(200);
     db1.close();

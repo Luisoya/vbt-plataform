@@ -1,13 +1,22 @@
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import { Link, Route, Routes } from 'react-router-dom';
-import { onSaveError } from './api.ts';
+import { onSaveError, type CycleDTO } from './api.ts';
 import { HomePage } from './pages/HomePage.tsx';
 import { CyclePage } from './pages/CyclePage.tsx';
+import { SeasonPage } from './pages/SeasonPage.tsx';
 import { ExercisePage } from './pages/ExercisePage.tsx';
 
 export interface Crumb {
   label: string;
   to?: string;
+}
+
+/** Migas Temporada › Ciclo (el ciclo enlaza a su página). */
+export function cycleCrumbs(c: CycleDTO, linkCycle = false): Crumb[] {
+  return [
+    ...(c.season ? [{ label: c.season.name, to: `/temporada/${c.season.id}` }] : []),
+    { label: c.name, to: linkCycle ? `/ciclo/${c.id}` : undefined },
+  ];
 }
 
 /** Cabecera con migas de pan + contenido de la página. */
@@ -66,6 +75,7 @@ export function App() {
   return (
     <Routes>
       <Route path="/" element={<HomePage />} />
+      <Route path="/temporada/:seasonId" element={<SeasonPage />} />
       <Route path="/ciclo/:cycleId" element={<CyclePage />} />
       <Route path="/ciclo/:cycleId/:exercise" element={<ExercisePage />} />
       <Route path="/ciclo/:cycleId/:exercise/:athleteId" element={<ExercisePage />} />

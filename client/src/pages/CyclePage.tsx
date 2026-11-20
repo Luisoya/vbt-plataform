@@ -1,12 +1,14 @@
 import { useEffect, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api, type CycleDTO } from '../api.ts';
-import { Loading, NotFound, Shell } from '../App.tsx';
+import { Loading, NotFound, Shell, cycleCrumbs } from '../App.tsx';
 import { EXERCISES, EXERCISE_KEYS } from '../../../shared/exercises.ts';
 
 export function CyclePage() {
   const cycleId = Number(useParams().cycleId);
+  const navigate = useNavigate();
   const [cycle, setCycle] = useState<CycleDTO | null | undefined>(undefined);
+  const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     setCycle(undefined);
@@ -17,10 +19,40 @@ export function CyclePage() {
   if (cycle === undefined) return <Loading />;
   if (cycle === null) return <NotFound message="Ciclo no encontrado." />;
 
+  async function deleteCycle() {
+    if (!cycle || busy) return;
+    setBusy(true);
+    try {
+      const s = await api.deleteSummary(cycle.id);
+      const r = s.records;
+      const msg =
+        `¿Eliminar el «${s.cycle.name}» de la ${s.season.name}?\n\n` +
+        `Se borrarán de forma permanente:\n` +
+        `· ${s.athletes} deportista(s) de este ciclo (en los 3 ejercicios)\n` +
+        `· ${r.test_points} par(es) carga-velocidad de Pre-test y Post-test\n` +
+        `· ${r.sessions} sesión(es) de seguimiento\n` +
+        `· ${r.status_entries} registro(s) del estado del deportista\n` +
+        `· ${r.imported_series} serie(s) importada(s) de T-Force\n\n` +
+        `Las demás temporadas y ciclos no se modifican. Esta acción no se puede deshacer.`;
+      if (!window.confirm(msg)) return;
+      await api.deleteCycle(s.cycle.id, s.season.id);
+      navigate(`/temporada/${s.season.id}`, { replace: true });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
-    <Shell crumbs={[{ label: cycle.name }]}>
-      <h2>{cycle.name}</h2>
-      <p className="sub">Selecciona un ejercicio.</p>
+    <Shell crumbs={cycleCrumbs(cycle)}>
+      <div className="subtabs-row" style={{ marginBottom: 4 }}>
+        <h2 style={{ margin: 0 }}>{cycle.name}</h2>
+        <a className="btn red" href={api.exportUrl(cycle.id)} download style={{ marginLeft: 'auto' }}>
+          EXPORTAR CICLO
+        </a>
+      </div>
+      <p className="sub">
+        {cycle.season?.name} · Selecciona un ejercicio.
+      </p>
       <div className="grid">
         {EXERCISE_KEYS.map((k) => {
           const ex = EXERCISES[k];
@@ -39,6 +71,11 @@ export function CyclePage() {
             </Link>
           );
         })}
+      </div>
+      <div style={{ marginTop: 28, display: 'flex' }}>
+        <button className="btn danger" onClick={deleteCycle} disabled={busy}>
+          Eliminar ciclo
+        </button>
       </div>
     </Shell>
   );

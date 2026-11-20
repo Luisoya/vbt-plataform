@@ -1,14 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
-  isValidPolyCurve,
-  polyAt,
-  polyFit2,
-  polyPercentCoefficients,
-  polyPercentTable,
-  polyReferenceVelocity,
-  polyTestWarnings,
-  polyTrackingDifference,
-  type PolyFitOk,
+  PERCENTS,
+  ROW_EQUATION,
+  ROW_MAX_VELOCITY,
+  ROW_MIN_VELOCITY,
+  rowPercentAtVelocity,
+  rowPercentOfLoad,
+  rowPercentTable,
+  rowReferenceVelocity,
+  rowVelocityAtPercent,
   estimateOneRM,
   isValidCurve,
   linearFit,
@@ -21,6 +21,7 @@ import {
   effortIndex,
   velocityLossPercent,
 } from '../shared/calc.ts';
+import linearBaseline from './fixtures/linear-baseline.json' with { type: 'json' };
 
 describe('comparación pre/post en cargas comunes', () => {
   it('solo cargas presentes en ambos tests, ordenadas, con cambio absoluto y relativo', () => {
@@ -167,22 +168,24 @@ describe('linearFit · caso de referencia', () => {
   });
 });
 
-describe('percentTable · 50–80 % 1RM', () => {
-  it('7 filas (50…80 en pasos del 5 %), cargas = %·1RM y velocidades sobre la recta', () => {
+describe('percentTable · 40–80 % 1RM', () => {
+  it('9 filas (40…80 en pasos del 5 %), cargas = %·1RM y velocidades sobre la recta', () => {
     const f = okFit();
     const rm = estimateOneRM(f, 0.32)!;
     const t = percentTable(f, rm);
-    expect(t.map((r) => r.percent)).toEqual([50, 55, 60, 65, 70, 75, 80]);
+    expect(t.map((r) => r.percent)).toEqual([40, 45, 50, 55, 60, 65, 70, 75, 80]);
     for (const row of t) {
       const load = (row.percent / 100) * ONE_RM;
       expect(row.load).toBeCloseTo(load, 8);
       expect(row.velocity).toBeCloseTo(A + B * load, 10);
     }
-    // Comprobaciones puntuales a mano: 50 % → 73,7037 kg, 0,9170 m/s ; 80 % → 117,9259 kg, 0,5588 m/s
-    expect(t[0].load).toBeCloseTo(73.7037, 4);
-    expect(t[0].velocity).toBeCloseTo(0.917, 4);
-    expect(t[6].load).toBeCloseTo(117.9259, 4);
-    expect(t[6].velocity).toBeCloseTo(0.5588, 4);
+    // Comprobaciones puntuales a mano: 40 % → 58,9630 kg, 1,0364 m/s ; 50 % → 73,7037 kg, 0,9170 m/s ; 80 % → 117,9259 kg, 0,5588 m/s
+    expect(t[0].load).toBeCloseTo(58.963, 3);
+    expect(t[0].velocity).toBeCloseTo(1.0364, 4);
+    expect(t[2].load).toBeCloseTo(73.7037, 4);
+    expect(t[2].velocity).toBeCloseTo(0.917, 4);
+    expect(t[8].load).toBeCloseTo(117.9259, 4);
+    expect(t[8].velocity).toBeCloseTo(0.5588, 4);
   });
 
   it('vacía si no hay 1RM', () => {
@@ -279,141 +282,78 @@ describe('Casos límite', () => {
   });
 });
 
-/* ===================== Remo tumbado: polinomio de 2.º grado con 1RM medido ===================== */
+/* ===================== Remo tumbado: ecuación fija (VMAX) ===================== */
 
-function okPoly(pts: { load: number; velocity: number }[]): PolyFitOk {
-  const f = polyFit2(pts);
-  if (!f.ok) throw new Error('el ajuste polinómico debería ser válido');
-  return f;
-}
+describe('remo tumbado · ecuación fija PV = 0,00016693·L² − 0,04524761·L + 3,60940856', () => {
+  it('reproduce los valores de control (±0,0001 m/s)', () => {
+    const control: [number, number][] = [[40, 2.0666], [50, 1.7644], [60, 1.4955], [70, 1.26], [80, 1.058], [100, 0.7539]];
+    for (const [L, pv] of control) expect(rowVelocityAtPercent(L)!).toBeCloseTo(pv, 4);
+    // Cálculo a mano en 40 %: 0,00016693·1600 = 0,267088; −0,04524761·40 = −1,8099044; + 3,60940856 = 2,06659216
+    expect(rowVelocityAtPercent(40)).toBeCloseTo(2.06659216, 10);
+  });
 
-// V = 2,0 − 0,012·L − 0,00005·L² → 1,74 1,44 1,10 0,72 0,30 en 20…100 kg
-const EXACT = [
-  { load: 20, velocity: 1.74 },
-  { load: 40, velocity: 1.44 },
-  { load: 60, velocity: 1.1 },
-  { load: 80, velocity: 0.72 },
-  { load: 100, velocity: 0.3 },
-];
+  it('inversa con la raíz menor: PV 1,5 → 59,82 %; PV 1,0 → 83,22 %; ida y vuelta exacta', () => {
+    expect(rowPercentAtVelocity(1.5)!).toBeCloseTo(59.82, 2);
+    expect(rowPercentAtVelocity(1.0)!).toBeCloseTo(83.22, 2);
+    for (const L of [5, 40, 62.5, 99.9]) expect(rowPercentAtVelocity(rowVelocityAtPercent(L))!).toBeCloseTo(L, 9);
+    expect(rowPercentAtVelocity(ROW_MIN_VELOCITY)).toBeCloseTo(100, 9);
+  });
 
-/** Método independiente: ecuaciones normales sin centrar, resueltas por la regla de Cramer. */
-function cramerPoly(pts: { load: number; velocity: number }[]) {
-  let n = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, t0 = 0, t1 = 0, t2 = 0;
-  for (const { load: x, velocity: y } of pts) {
-    n++; s1 += x; s2 += x * x; s3 += x ** 3; s4 += x ** 4; t0 += y; t1 += x * y; t2 += x * x * y;
+  it('rango válido 0 < L ≤ 100 (PV entre 0,7539 y 3,6094): fuera de rango no se extrapola', () => {
+    expect(ROW_MIN_VELOCITY).toBeCloseTo(0.7539, 4);
+    expect(ROW_MAX_VELOCITY).toBeCloseTo(3.6094, 4);
+    expect(rowVelocityAtPercent(0)).toBeNull();
+    expect(rowVelocityAtPercent(-5)).toBeNull();
+    expect(rowVelocityAtPercent(100.01)).toBeNull();
+    expect(rowVelocityAtPercent(135.5)).toBeNull();
+    expect(rowPercentAtVelocity(0.6)).toBeNull(); // por debajo del 100 % (incluye el mínimo de la parábola, 0,543)
+    expect(rowPercentAtVelocity(0.5)).toBeNull(); // discriminante negativo
+    expect(rowPercentAtVelocity(3.7)).toBeNull(); // L ≤ 0
+    expect(rowPercentAtVelocity(Number.NaN)).toBeNull();
+    // El mínimo de la parábola está en L ≈ 135,5 % (PV ≈ 0,543), fuera del rango útil.
+    const Lmin = -ROW_EQUATION.c1 / (2 * ROW_EQUATION.c2);
+    expect(Lmin).toBeCloseTo(135.53, 2);
+  });
+
+  it('kg ↔ %1RM con el 1RM medido; referencia y tabla 40–80 %', () => {
+    expect(rowPercentOfLoad(45, 90)).toBeCloseTo(50, 12);
+    expect(rowPercentOfLoad(45, null)).toBeNull();
+    const ok = rowReferenceVelocity(45, 90);
+    expect(ok.ok && ok.velocity).toBeCloseTo(1.7644, 4);
+    expect(rowReferenceVelocity(95, 90)).toMatchObject({ ok: false, reason: 'out-of-range' });
+    expect(rowReferenceVelocity(45, null)).toMatchObject({ ok: false, reason: 'missing-one-rm' });
+    const t = rowPercentTable(90);
+    expect(t.map((r) => r.percent)).toEqual([40, 45, 50, 55, 60, 65, 70, 75, 80]);
+    expect(t[0]).toMatchObject({ load: 36 });
+    expect(t[0].velocity).toBeCloseTo(2.0666, 4);
+    expect(t[8].load).toBeCloseTo(72, 12);
+    expect(t[8].velocity).toBeCloseTo(1.058, 4);
+    expect(rowPercentTable(null)).toEqual([]);
+  });
+});
+
+/* ===================== No regresión: sentadilla y press de banca ===================== */
+
+describe('no regresión del modelo lineal (resultados capturados antes de la actualización)', () => {
+  for (const c of linearBaseline) {
+    it(c.name, () => {
+      const fit = linearFit(c.points.map(([load, velocity]) => ({ load, velocity })));
+      if (fit.ok) expect({ a: fit.a, b: fit.b, r2: fit.r2, n: fit.n }).toEqual(c.fit);
+      else expect({ reason: fit.reason }).toEqual(c.fit);
+      const oneRM = estimateOneRM(fit, c.v1rm);
+      expect(oneRM).toEqual(c.oneRM);
+      // La tabla ahora empieza en el 40 %: las filas 50–80 % deben ser idénticas a las de antes.
+      const table = percentTable(fit, oneRM).filter((r) => r.percent >= 50);
+      expect(table).toEqual(c.table);
+      for (const r of c.reference) {
+        expect(referenceVelocity(fit, r.load)).toEqual(r.ref);
+        expect(trackingDifference(fit, r.load, 1.0)).toEqual(r.diff);
+      }
+      expect(testWarnings(fit, c.v1rm)).toEqual(c.warnings);
+    });
   }
-  const det = (m: number[][]) =>
-    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
-    m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
-    m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
-  const M = [[n, s1, s2], [s1, s2, s3], [s2, s3, s4]];
-  const T = [t0, t1, t2];
-  const D = det(M);
-  const col = (j: number) => det(M.map((row, i) => row.map((v, k) => (k === j ? T[i] : v))));
-  return { a: col(0) / D, b: col(1) / D, c: col(2) / D };
-}
 
-describe('polyFit2 · remo tumbado (VMAX)', () => {
-  it('recupera exactamente un polinomio conocido (R² = 1)', () => {
-    const f = okPoly(EXACT);
-    expect(f.a).toBeCloseTo(2.0, 10);
-    expect(f.b).toBeCloseTo(-0.012, 12);
-    expect(f.c).toBeCloseTo(-0.00005, 14);
-    expect(f.r2).toBeCloseTo(1, 12);
-  });
-
-  it('con 3 puntos coincide con la interpolación de Lagrange calculada a mano', () => {
-    // (30; 1,85) (50; 1,45) (70; 0,95) → c = −0,000125 ; b = −0,01 ; a = 2,2625
-    const f = okPoly([
-      { load: 30, velocity: 1.85 },
-      { load: 50, velocity: 1.45 },
-      { load: 70, velocity: 0.95 },
-    ]);
-    expect(f.c).toBeCloseTo(-0.000125, 12);
-    expect(f.b).toBeCloseTo(-0.01, 10);
-    expect(f.a).toBeCloseTo(2.2625, 10);
-  });
-
-  it('con datos con ruido coincide con un método independiente (Cramer) y R² = 1 − SSres/SStot', () => {
-    const pts = [
-      { load: 20, velocity: 1.92 },
-      { load: 30, velocity: 1.78 },
-      { load: 40, velocity: 1.6 },
-      { load: 50, velocity: 1.43 },
-      { load: 60, velocity: 1.2 },
-      { load: 70, velocity: 0.98 },
-    ];
-    const f = okPoly(pts);
-    const ind = cramerPoly(pts);
-    expect(f.a).toBeCloseTo(ind.a, 8);
-    expect(f.b).toBeCloseTo(ind.b, 10);
-    expect(f.c).toBeCloseTo(ind.c, 12);
-    const my = pts.reduce((s, p) => s + p.velocity, 0) / pts.length;
-    const ssTot = pts.reduce((s, p) => s + (p.velocity - my) ** 2, 0);
-    const ssRes = pts.reduce((s, p) => s + (p.velocity - (ind.a + ind.b * p.load + ind.c * p.load ** 2)) ** 2, 0);
-    expect(f.r2).toBeCloseTo(1 - ssRes / ssTot, 10);
-  });
-
-  it('coeficientes en %1RM: c1 = b·1RM/100, c2 = c·(1RM/100)²', () => {
-    const f = okPoly(EXACT);
-    const k = polyPercentCoefficients(f, 110);
-    expect(k.c0).toBeCloseTo(2.0, 10);
-    expect(k.c1).toBeCloseTo(-0.0132, 12);
-    expect(k.c2).toBeCloseTo(-0.0000605, 14);
-    // misma velocidad en %1RM que en kg
-    expect(k.c0 + k.c1 * 50 + k.c2 * 2500).toBeCloseTo(polyAt(f, 55), 12);
-  });
-
-  it('tabla 50–80 % con 1RM medido: 7 filas, cargas = %·1RM y velocidades sobre el polinomio', () => {
-    const f = okPoly(EXACT);
-    const t = polyPercentTable(f, 110);
-    expect(t.map((r) => r.percent)).toEqual([50, 55, 60, 65, 70, 75, 80]);
-    expect(t[0].load).toBeCloseTo(55, 10);
-    expect(t[0].velocity).toBeCloseTo(1.18875, 10); // 2 − 0,66 − 0,15125
-    for (const r of t) {
-      expect(r.load).toBeCloseTo((r.percent / 100) * 110, 10);
-      expect(r.velocity).toBeCloseTo(2 - 0.012 * r.load - 0.00005 * r.load ** 2, 10);
-    }
-    expect(polyTestWarnings(f, 110)).toEqual([]);
-  });
-
-  it('seguimiento: referencia y diferencia con el polinomio del pre-test (no necesita 1RM)', () => {
-    const f = okPoly(EXACT);
-    expect(polyReferenceVelocity(f, 60)).toBeCloseTo(1.1, 10);
-    expect(polyTrackingDifference(f, 60, 1.15)).toBeCloseTo(0.05, 10);
-    expect(polyTrackingDifference(f, 60, 1.05)).toBeCloseTo(-0.05, 10);
-    expect(polyTrackingDifference(f, null, 1.05)).toBeNull();
-  });
-
-  it('casos límite: < 3 puntos, < 3 cargas distintas, curva creciente, 1RM vacío y cargas > 1RM', () => {
-    const two = polyFit2(EXACT.slice(0, 2));
-    expect(two.ok).toBe(false);
-    expect(polyTestWarnings(two, 110)).toEqual(['insufficient-points']);
-
-    const dup = polyFit2([
-      { load: 40, velocity: 1.4 },
-      { load: 40, velocity: 1.42 },
-      { load: 60, velocity: 1.1 },
-      { load: 60, velocity: 1.12 },
-    ]);
-    expect(dup.ok).toBe(false);
-    expect(polyTestWarnings(dup, 110)).toEqual(['few-distinct-loads']);
-
-    const up = okPoly([
-      { load: 20, velocity: 0.8 },
-      { load: 40, velocity: 1.0 },
-      { load: 60, velocity: 1.3 },
-      { load: 80, velocity: 1.5 },
-    ]);
-    expect(isValidPolyCurve(up)).toBe(false);
-    expect(polyTestWarnings(up, 100)).toContain('non-decreasing');
-    expect(polyPercentTable(up, 100)).toEqual([]);
-    expect(polyReferenceVelocity(up, 50)).toBeNull();
-
-    const f = okPoly(EXACT);
-    expect(polyPercentTable(f, null)).toEqual([]);
-    expect(polyTestWarnings(f, null)).toEqual(['missing-one-rm']);
-    expect(polyTestWarnings(f, 90)).toEqual(['load-above-one-rm']);
-    expect(polyTestWarnings(okPoly(EXACT.slice(0, 3)), 110)).toEqual(['few-points']);
+  it('la tabla tiene exactamente los 9 porcentajes 40–80 %', () => {
+    expect([...PERCENTS]).toEqual([40, 45, 50, 55, 60, 65, 70, 75, 80]);
   });
 });

@@ -4,7 +4,12 @@ import path from 'node:path';
 
 export type DB = Database.Database;
 
-const SCHEMA = `
+/**
+ * Esquema de partida (versión 1): el de la primera versión de la plataforma.
+ * Las bases de datos creadas antes de las migraciones versionadas tienen user_version = 0;
+ * este bloque es idempotente y las deja en la versión 1 sin tocar sus datos.
+ */
+const SCHEMA_V1 = `
 CREATE TABLE IF NOT EXISTS cycles (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   name       TEXT    NOT NULL,
@@ -49,24 +54,201 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE INDEX IF NOT EXISTS idx_sessions_athlete ON sessions(athlete_id);
 `;
 
-/** Abre (o crea) la base de datos, aplica el esquema y crea los ciclos 1 y 2 si no existe ninguno. */
-export function openDb(file: string): DB {
-  if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
+function hasColumn(db: DB, table: string, col: string) {
+  return (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some((c) => c.name === col);
+}
+
+interface Migration {
+  version: number;
+  name: string;
+  up: (db: DB) => void;
+}
+
+export const MIGRATIONS: Migration[] = [
+  {
+    version: 1,
+    name: 'esquema inicial',
+    up: (db) => {
+      db.exec(SCHEMA_V1);
+      // Columnas añadidas antes de existir las migraciones versionadas.
+      if (!hasColumn(db, 'test_params', 'one_rm_kg')) db.exec('ALTER TABLE test_params ADD COLUMN one_rm_kg REAL');
+      if (!hasColumn(db, 'sessions', 'slowest_rep_velocity_ms')) db.exec('ALTER TABLE sessions ADD COLUMN slowest_rep_velocity_ms REAL');
+    },
+  },
+  {
+    version: 2,
+    name: 'temporadas',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE seasons (
+          id         INTEGER PRIMARY KEY AUTOINCREMENT,
+          year       INTEGER NOT NULL UNIQUE,
+          name       TEXT    NOT NULL,
+          created_at TEXT    NOT NULL
+        );
+        ALTER TABLE cycles ADD COLUMN season_id INTEGER REFERENCES seasons(id) ON DELETE CASCADE;
+        ALTER TABLE cycles ADD COLUMN number INTEGER;
+      `);
+      // Cada ciclo existente va a la temporada del año en que se creó (todos los actuales: 2026),
+      // numerado desde 1 dentro de su temporada en su orden de creación. No se borra ni se recrea ninguno.
+      const cycles = db.prepare('SELECT id, created_at FROM cycles ORDER BY id').all() as Array<{ id: number; created_at: string }>;
+      const seasonOf = new Map<number, number>();
+      const counter = new Map<number, number>();
+      const insSeason = db.prepare('INSERT INTO seasons (year, name, created_at) VALUES (?, ?, ?)');
+      const upd = db.prepare('UPDATE cycles SET season_id = ?, number = ?, name = ? WHERE id = ?');
+      for (const c of cycles) {
+        const year = Number(String(c.created_at).slice(0, 4));
+        if (!Number.isInteger(year) || year < 2000) throw new Error(`Ciclo ${c.id}: fecha de creación no válida (${c.created_at})`);
+        if (!seasonOf.has(year)) seasonOf.set(year, Number(insSeason.run(year, `Temporada ${year}`, c.created_at).lastInsertRowid));
+        const sid = seasonOf.get(year)!;
+        const n = (counter.get(sid) ?? 0) + 1;
+        counter.set(sid, n);
+        upd.run(sid, n, `Ciclo de entrenamiento ${n}`, c.id);
+      }
+      db.exec('CREATE UNIQUE INDEX idx_cycles_season_number ON cycles(season_id, number)');
+    },
+  },
+  {
+    version: 3,
+    name: 'identidad del deportista',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE persons (
+          id         INTEGER PRIMARY KEY AUTOINCREMENT,
+          name       TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        ALTER TABLE athletes ADD COLUMN person_id INTEGER REFERENCES persons(id);
+      `);
+      // Una persona por registro existente: no se fusiona a nadie automáticamente.
+      const rows = db.prepare('SELECT id, name FROM athletes ORDER BY id').all() as Array<{ id: number; name: string }>;
+      const ins = db.prepare('INSERT INTO persons (name, created_at) VALUES (?, ?)');
+      const upd = db.prepare('UPDATE athletes SET person_id = ? WHERE id = ?');
+      for (const r of rows) upd.run(Number(ins.run(r.name, new Date().toISOString()).lastInsertRowid), r.id);
+      db.exec('CREATE UNIQUE INDEX idx_athletes_person ON athletes(cycle_id, exercise, person_id)');
+    },
+  },
+  {
+    version: 4,
+    name: 'importador T-Force, seguimiento, estado y procedencia',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE tforce_series (
+          id               INTEGER PRIMARY KEY AUTOINCREMENT,
+          athlete_id       INTEGER NOT NULL REFERENCES athletes(id) ON DELETE CASCADE,
+          person_id        INTEGER NOT NULL REFERENCES persons(id),
+          exercise         TEXT    NOT NULL CHECK (exercise IN ('squat', 'bench', 'row')),
+          file_name        TEXT    NOT NULL,
+          file_sha256      TEXT    NOT NULL UNIQUE,
+          session_key      TEXT    NOT NULL,
+          session_kind     TEXT    NOT NULL CHECK (session_kind IN ('pre', 'post', 'training')),
+          series_datetime  TEXT    NOT NULL,
+          load_kg          REAL    NOT NULL,
+          rep_count        INTEGER NOT NULL,
+          velocity_type    TEXT    NOT NULL CHECK (velocity_type IN ('VMP', 'VMAX')),
+          best_velocity_ms REAL    NOT NULL,
+          first_velocity_ms REAL   NOT NULL,
+          last_velocity_ms REAL    NOT NULL,
+          role             TEXT    NOT NULL,
+          imported_at      TEXT    NOT NULL,
+          UNIQUE (person_id, exercise, series_datetime, load_kg)
+        );
+        CREATE INDEX idx_tforce_series_athlete ON tforce_series(athlete_id);
+
+        CREATE TABLE status_entries (
+          id               INTEGER PRIMARY KEY AUTOINCREMENT,
+          athlete_id       INTEGER NOT NULL REFERENCES athletes(id) ON DELETE CASCADE,
+          session_datetime TEXT    NOT NULL,
+          load_kg          REAL    NOT NULL,
+          best_velocity_ms REAL    NOT NULL,
+          velocity_type    TEXT    NOT NULL CHECK (velocity_type IN ('VMP', 'VMAX')),
+          source_series_id INTEGER REFERENCES tforce_series(id) ON DELETE SET NULL,
+          UNIQUE (athlete_id, session_datetime, load_kg)
+        );
+
+        CREATE TABLE exercise_aliases (
+          tforce_name TEXT PRIMARY KEY,
+          exercise    TEXT NOT NULL CHECK (exercise IN ('squat', 'bench', 'row'))
+        );
+        CREATE TABLE person_aliases (
+          tforce_name TEXT PRIMARY KEY,
+          person_id   INTEGER NOT NULL REFERENCES persons(id) ON DELETE CASCADE
+        );
+
+        ALTER TABLE sessions RENAME COLUMN first_rep_velocity_ms TO v1_ms;
+        ALTER TABLE sessions RENAME COLUMN slowest_rep_velocity_ms TO v2_ms;
+        ALTER TABLE sessions ADD COLUMN session_datetime TEXT;
+        ALTER TABLE sessions ADD COLUMN source TEXT NOT NULL DEFAULT 'manual';
+        ALTER TABLE sessions ADD COLUMN source_series_id INTEGER REFERENCES tforce_series(id) ON DELETE SET NULL;
+        CREATE UNIQUE INDEX idx_sessions_tforce ON sessions(athlete_id, session_datetime) WHERE source = 'tforce';
+
+        ALTER TABLE test_points ADD COLUMN source TEXT NOT NULL DEFAULT 'manual';
+        ALTER TABLE test_points ADD COLUMN source_series_id INTEGER REFERENCES tforce_series(id) ON DELETE SET NULL;
+        ALTER TABLE test_params ADD COLUMN source TEXT NOT NULL DEFAULT 'manual';
+        ALTER TABLE test_params ADD COLUMN source_detail TEXT;
+      `);
+      // Alias conocido de la muestra real de T-Force («Sentadilla Completa (multipower)»), normalizado como normKey()
+      // de server/tforce.ts: sin tildes, en minúsculas y sin espacios.
+      db.prepare('INSERT INTO exercise_aliases (tforce_name, exercise) VALUES (?, ?)').run('sentadillacompleta(multipower)', 'squat');
+    },
+  },
+];
+
+export const SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;
+
+export interface OpenDbOptions {
+  /** Carpeta de copias de seguridad (por defecto, «backups» junto a la BD). */
+  backupDir?: string;
+}
+
+/**
+ * Abre (o crea) la base de datos y aplica las migraciones pendientes.
+ * Antes de migrar una BD existente con datos se guarda una copia completa (VACUUM INTO).
+ * Si no hay ninguna temporada, crea la del año actual con los ciclos 1 y 2.
+ */
+export function openDb(file: string, opts: OpenDbOptions = {}): DB {
+  const isFile = file !== ':memory:';
+  const existed = isFile && fs.existsSync(file);
+  if (isFile) fs.mkdirSync(path.dirname(file), { recursive: true });
   const db = new Database(file);
   db.pragma('foreign_keys = ON');
-  db.exec(SCHEMA);
-  // Migración: 1RM medido (kg) por test, usado por el modelo polinómico del remo tumbado.
-  const cols = db.prepare('PRAGMA table_info(test_params)').all() as Array<{ name: string }>;
-  if (!cols.some((c) => c.name === 'one_rm_kg')) db.exec('ALTER TABLE test_params ADD COLUMN one_rm_kg REAL');
-  // Migración: velocidad de la repetición más lenta de la serie (pérdida de velocidad e índice de esfuerzo).
-  const sCols = db.prepare('PRAGMA table_info(sessions)').all() as Array<{ name: string }>;
-  if (!sCols.some((c) => c.name === 'slowest_rep_velocity_ms')) db.exec('ALTER TABLE sessions ADD COLUMN slowest_rep_velocity_ms REAL');
-  const { c } = db.prepare('SELECT COUNT(*) AS c FROM cycles').get() as { c: number };
+
+  const current = db.pragma('user_version', { simple: true }) as number;
+  const pending = MIGRATIONS.filter((m) => m.version > current);
+  if (pending.length > 0) {
+    const hasData = (db.prepare("SELECT COUNT(*) AS c FROM sqlite_master WHERE type = 'table' AND name = 'cycles'").get() as { c: number }).c > 0;
+    if (existed && hasData) {
+      const dir = opts.backupDir ?? path.join(path.dirname(file), 'backups');
+      fs.mkdirSync(dir, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const target = path.join(dir, `${path.basename(file, path.extname(file))}-v${current}-${stamp}.db`);
+      db.prepare('VACUUM INTO ?').run(target);
+    }
+    // Las claves foráneas se comprueban al final de cada migración (no a mitad de un ALTER).
+    db.pragma('foreign_keys = OFF');
+    try {
+      for (const m of pending) {
+        db.transaction(() => {
+          m.up(db);
+          const bad = db.pragma('foreign_key_check') as unknown[];
+          if (bad.length > 0) throw new Error(`Migración ${m.version} (${m.name}): integridad referencial rota`);
+          db.pragma(`user_version = ${m.version}`);
+        })();
+      }
+    } finally {
+      db.pragma('foreign_keys = ON');
+    }
+  }
+
+  const { c } = db.prepare('SELECT COUNT(*) AS c FROM seasons').get() as { c: number };
   if (c === 0) {
-    const ins = db.prepare('INSERT INTO cycles (name, created_at) VALUES (?, ?)');
+    const now = new Date().toISOString();
+    const year = new Date().getFullYear();
     db.transaction(() => {
-      ins.run('Ciclo de entrenamiento 1', new Date().toISOString());
-      ins.run('Ciclo de entrenamiento 2', new Date().toISOString());
+      const sid = Number(db.prepare('INSERT INTO seasons (year, name, created_at) VALUES (?, ?, ?)').run(year, `Temporada ${year}`, now).lastInsertRowid);
+      const ins = db.prepare('INSERT INTO cycles (name, created_at, season_id, number) VALUES (?, ?, ?, ?)');
+      ins.run('Ciclo de entrenamiento 1', now, sid, 1);
+      ins.run('Ciclo de entrenamiento 2', now, sid, 2);
     })();
   }
   return db;

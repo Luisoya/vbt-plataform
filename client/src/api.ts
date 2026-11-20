@@ -4,21 +4,63 @@
  * Toda lectura espera antes a que se envíen los cambios pendientes, para no leer datos antiguos.
  */
 
-export interface PointDTO { id: number; test: 'pre' | 'post'; load_kg: number | null; velocity_ms: number | null; position: number }
-export interface SessionDTO { id: number; label_or_date: string; load_kg: number | null; first_rep_velocity_ms: number | null; slowest_rep_velocity_ms: number | null; position: number }
-export interface TestDTO { points: PointDTO[]; v1rm_ms: number | null; one_rm_kg: number | null }
+export type Source = 'manual' | 'tforce' | 'transfer';
+export interface PointDTO { id: number; test: 'pre' | 'post'; load_kg: number | null; velocity_ms: number | null; position: number; source: Source }
+export interface SessionDTO {
+  id: number;
+  label_or_date: string;
+  load_kg: number | null;
+  /** V1: velocidad de la repetición más rápida de la serie principal. */
+  v1_ms: number | null;
+  /** V2: velocidad de la última repetición (orden real) de esa serie. */
+  v2_ms: number | null;
+  position: number;
+  session_datetime: string | null;
+  source: Source;
+}
+export interface StatusEntryDTO { id: number; session_datetime: string; load_kg: number; best_velocity_ms: number; velocity_type: 'VMP' | 'VMAX' }
+export interface TestDTO {
+  points: PointDTO[];
+  v1rm_ms: number | null;
+  one_rm_kg: number | null;
+  source: Source;
+  source_detail: Record<string, unknown> | null;
+}
 export interface AthleteDTO {
   id: number;
   cycle_id: number;
+  person_id: number;
   exercise: 'squat' | 'bench' | 'row';
   name: string;
   tests: { pre: TestDTO; post: TestDTO };
   sessions: SessionDTO[];
+  status: StatusEntryDTO[];
 }
-export interface CycleDTO { id: number; name: string; created_at: string; athlete_count?: number; counts?: Record<string, number> }
+export interface SeasonDTO { id: number; year: number; name: string; created_at: string; cycle_count?: number; cycles?: CycleDTO[] }
+export interface CycleDTO {
+  id: number;
+  name: string;
+  number: number;
+  created_at: string;
+  season_id: number;
+  athlete_count?: number;
+  counts?: Record<string, number>;
+  season?: SeasonDTO;
+}
+export interface PersonDTO { id: number; name: string }
+export interface DeleteSummaryDTO {
+  cycle: { id: number; name: string; number: number };
+  season: SeasonDTO;
+  athletes: number;
+  records: { test_points: number; sessions: number; status_entries: number; imported_series: number };
+}
 
 export class ApiError extends Error {
-  constructor(public status: number, message: string) {
+  constructor(
+    public status: number,
+    message: string,
+    public body: Record<string, unknown> = {},
+  ) {
     super(message);
   }
 }
@@ -43,10 +85,12 @@ async function request<T>(method: string, url: string, body?: unknown, keepalive
   });
   if (!res.ok) {
     let msg = `${res.status}`;
+    let body: Record<string, unknown> = {};
     try {
-      msg = (await res.json()).error ?? msg;
+      body = await res.json();
+      msg = (body.error as string) ?? msg;
     } catch { /* sin cuerpo */ }
-    throw new ApiError(res.status, msg);
+    throw new ApiError(res.status, msg, body);
   }
   return (res.status === 204 ? undefined : await res.json()) as T;
 }
@@ -107,13 +151,27 @@ async function mutate<T>(method: string, url: string, body?: unknown) {
   }
 }
 
+/** Petición que no muestra el aviso global de guardado (los errores los gestiona quien llama). */
+async function call<T>(method: string, url: string, body?: unknown) {
+  await flush();
+  return track(request<T>(method, url, body));
+}
+
 export const api = {
-  cycles: () => get<CycleDTO[]>('/api/cycles'),
-  createCycle: () => mutate<CycleDTO>('POST', '/api/cycles'),
+  seasons: () => get<SeasonDTO[]>('/api/seasons'),
+  createSeason: (year?: number) => mutate<SeasonDTO>('POST', '/api/seasons', year != null ? { year } : {}),
+  season: (id: number) => get<SeasonDTO>(`/api/seasons/${id}`),
+  createCycle: (seasonId: number) => mutate<CycleDTO>('POST', `/api/seasons/${seasonId}/cycles`),
   cycle: (id: number) => get<CycleDTO>(`/api/cycles/${id}`),
+  deleteSummary: (id: number) => get<DeleteSummaryDTO>(`/api/cycles/${id}/delete-summary`),
+  deleteCycle: (id: number, seasonId: number) => mutate<unknown>('DELETE', `/api/cycles/${id}`, { confirm_cycle_id: id, confirm_season_id: seasonId }),
+  exportUrl: (id: number) => `/api/cycles/${id}/export`,
+
+  persons: () => get<PersonDTO[]>('/api/persons'),
   athletes: (cycleId: number, ex: string) => get<{ id: number; name: string }[]>(`/api/cycles/${cycleId}/exercises/${ex}/athletes`),
-  createAthlete: (cycleId: number, ex: string, name: string) =>
-    mutate<AthleteDTO>('POST', `/api/cycles/${cycleId}/exercises/${ex}/athletes`, { name }),
+  /** Alta: { person_id } (persona existente) o { name, new_person? }. Un 409 con candidatas se gestiona en la página. */
+  createAthlete: (cycleId: number, ex: string, body: { person_id?: number; name?: string; new_person?: boolean }) =>
+    call<AthleteDTO>('POST', `/api/cycles/${cycleId}/exercises/${ex}/athletes`, body),
   athlete: (cycleId: number, ex: string, id: number) => get<AthleteDTO>(`/api/cycles/${cycleId}/exercises/${ex}/athletes/${id}`),
   deleteAthlete: (id: number) => mutate<void>('DELETE', `/api/athletes/${id}`),
 
@@ -128,16 +186,90 @@ export const api = {
     queueSave(`params:${athleteId}:${test}`, 'PUT', `/api/athletes/${athleteId}/tests/${test}/params`, { one_rm_kg }),
 
   addSession: (athleteId: number, label_or_date: string) =>
-    mutate<SessionDTO>('POST', `/api/athletes/${athleteId}/sessions`, { label_or_date, load_kg: null, first_rep_velocity_ms: null }),
+    mutate<SessionDTO>('POST', `/api/athletes/${athleteId}/sessions`, { label_or_date, load_kg: null, v1_ms: null, v2_ms: null }),
   saveSession: (
     athleteId: number,
     sessionId: number,
-    fields: {
-      label_or_date?: string;
-      load_kg?: number | null;
-      first_rep_velocity_ms?: number | null;
-      slowest_rep_velocity_ms?: number | null;
-    },
+    fields: { label_or_date?: string; load_kg?: number | null; v1_ms?: number | null; v2_ms?: number | null },
   ) => queueSave(`session:${sessionId}`, 'PATCH', `/api/athletes/${athleteId}/sessions/${sessionId}`, fields),
   deleteSession: (athleteId: number, sessionId: number) => mutate<void>('DELETE', `/api/athletes/${athleteId}/sessions/${sessionId}`),
+
+  /** Importación T-Force: sube el ZIP y devuelve la vista previa (no guarda nada). */
+  importPreview: async (athleteId: number, file: File) => {
+    await flush();
+    const res = await fetch(`/api/athletes/${athleteId}/tforce/preview`, { method: 'POST', headers: { 'Content-Type': 'application/zip' }, body: file });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new ApiError(res.status, body.error ?? `${res.status}`, body);
+    return body as ImportPreview;
+  },
+  importRefresh: (athleteId: number, token: string, decisions: ImportDecisions) =>
+    call<ImportPreview>('POST', `/api/athletes/${athleteId}/tforce/preview/${token}`, decisions),
+  importConfirm: (athleteId: number, token: string, decisions: ImportDecisions) =>
+    call<ImportSummary>('POST', `/api/athletes/${athleteId}/tforce/confirm/${token}`, decisions),
 };
+
+/* ---------- Tipos de la importación T-Force (espejo de server/importer.ts) ---------- */
+export type SessionKind = 'pre' | 'post' | 'training';
+export interface ImportSeriesView {
+  datetime: string;
+  time: string;
+  fileName: string;
+  load: number;
+  repCount: number | null;
+  best: number | null;
+  first: number | null;
+  last: number | null;
+  status: 'new' | 'already' | 'error';
+  role: string;
+  note: string | null;
+}
+export interface ImportSessionView {
+  key: string;
+  folder: string;
+  date: string;
+  exerciseRaw: string;
+  exercise: 'squat' | 'bench' | 'row' | null;
+  velocityType: 'VMP' | 'VMAX' | null;
+  destAthleteId: number | null;
+  willCreateAthlete: boolean;
+  classification: 'test' | 'training' | 'unknown' | null;
+  reasons: string[];
+  suggestedKind: SessionKind | null;
+  allowedKinds: SessionKind[];
+  confirmations: string[];
+  blocked: string | null;
+  alreadyImported: boolean;
+  series: ImportSeriesView[];
+  test: { curve: { load: number; velocity: number; datetime: string }[]; excluded: string[]; peakLoad: number } | null;
+  training: {
+    candidates: { load: number; series: string[] }[];
+    ambiguous: boolean;
+    message: string | null;
+    proposal: { load: number; series: string[] } | null;
+    v1: number | null;
+    v2: number | null;
+    firstSeries: string | null;
+  } | null;
+  status: { load: number; velocity: number; datetime: string }[];
+  oneRmSuggestion: number | null;
+}
+export interface ImportPreview {
+  token: string;
+  personName: string;
+  fileAthletes: string[];
+  personCheck: { ok: boolean; needsConfirm: boolean; message: string | null };
+  unknownExercises: string[];
+  sessions: ImportSessionView[];
+  issues: { path: string; level: 'error' | 'warning'; message: string }[];
+  ignored: string[];
+  totals: { sessions: number; series: number };
+}
+export interface ImportDecisions {
+  personConfirmed?: boolean;
+  exerciseAliases?: Record<string, 'squat' | 'bench' | 'row'>;
+  sessions?: Record<string, { action: 'import' | 'skip'; kind?: SessionKind; mainSeries?: string[]; oneRm?: number | null }>;
+}
+export interface ImportSummary {
+  imported: { key: string; date: string; exercise: 'squat' | 'bench' | 'row'; kind: SessionKind; athleteId: number; detail: string }[];
+  skipped: { key: string; date: string; reason: string }[];
+}

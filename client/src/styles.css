@@ -122,3 +122,23 @@ tr.row-alert input { border-color: #f1c4c4; }
   .chartbox { height: 260px; }
   button.btn.danger { margin-left: 0; }
 }
+a.btn {
+  display: inline-block; font: inherit; font-weight: 600; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--accent);
+  background: var(--accent); color: #fff; cursor: pointer; white-space: nowrap; text-decoration: none;
+}
+a.btn.red, button.btn.red { background: var(--neg); border-color: var(--neg); color: #fff; letter-spacing: 0.02em; }
+a.btn.red:hover, button.btn.red:hover { filter: brightness(0.94); }
+.src-tag { display: inline-block; font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 99px; background: #eceef2; color: var(--muted); margin-left: 6px; vertical-align: middle; }
+.dialog-backdrop { position: fixed; inset: 0; background: rgba(20, 23, 31, 0.45); z-index: 20; display: flex; align-items: flex-start; justify-content: center; overflow-y: auto; padding: 32px 16px; }
+.dialog { background: var(--card); border-radius: var(--radius); width: min(980px, 100%); padding: 22px; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.2); }
+.dialog h3 { margin: 0 0 6px; font-size: 18px; }
+.dialog .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; flex-wrap: wrap; }
+.import-session { border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin-top: 12px; }
+.import-session.blocked { background: #fafbfc; }
+.import-session .head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+.import-session .head b { font-size: 14px; }
+.import-session select, .dialog select { font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+.import-session table td, .import-session table th { font-size: 12px; padding: 4px 6px; }
+tr.row-muted td { color: var(--muted); }
+.check { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; margin: 8px 0; }
+.ok { background: #e3f5ec; border: 1px solid #bfe5d1; color: #0d6b41; border-radius: 8px; padding: 10px 12px; font-size: 12.5px; margin-bottom: 12px; }
