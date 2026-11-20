@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api, type SeasonDTO } from '../api.ts';
 import { Loading, NotFound, Shell } from '../App.tsx';
 
@@ -8,6 +8,7 @@ export function SeasonPage() {
   const seasonId = Number(useParams().seasonId);
   const [season, setSeason] = useState<SeasonDTO | null | undefined>(undefined);
   const [busy, setBusy] = useState(false);
+  const navigate = useNavigate();
 
   useEffect(() => {
     setSeason(undefined);
@@ -21,6 +22,40 @@ export function SeasonPage() {
     try {
       await api.createCycle(season.id);
       setSeason(await api.season(season.id));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function deleteSeason() {
+    if (!season || busy) return;
+    setBusy(true);
+    try {
+      const s = await api.seasonDeleteSummary(season.id);
+      const r = s.records;
+      const msg =
+        `¿Eliminar la «${s.season.name}» completa?
+
+` +
+        `Se borrarán de forma permanente:
+` +
+        `· ${s.cycles} ciclo(s) de entrenamiento
+` +
+        `· ${s.athletes} deportista(s) en sus ciclos (en los 3 ejercicios)
+` +
+        `· ${r.test_points} par(es) carga-velocidad de Pre-test y Post-test
+` +
+        `· ${r.sessions} sesión(es) de seguimiento
+` +
+        `· ${r.status_entries} registro(s) del estado del deportista
+` +
+        `· ${r.imported_series} serie(s) importada(s) de T-Force
+
+` +
+        `Las demás temporadas no se modifican. Esta acción no se puede deshacer.`;
+      if (!window.confirm(msg)) return;
+      await api.deleteSeason(s.season.id, s.season.year);
+      navigate('/', { replace: true });
     } finally {
       setBusy(false);
     }
@@ -55,6 +90,11 @@ export function SeasonPage() {
             <div className="plus">+</div>
             Crear nuevo ciclo de entrenamiento
           </div>
+        </button>
+      </div>
+      <div style={{ marginTop: 28, display: 'flex' }}>
+        <button className="btn danger" onClick={deleteSeason} disabled={busy}>
+          Eliminar temporada
         </button>
       </div>
     </Shell>

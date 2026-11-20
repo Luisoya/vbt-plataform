@@ -205,6 +205,43 @@ export function createApp(db: DB) {
     res.json({ ...s, cycles: q.cyclesOfSeason.all(s.id) });
   });
 
+  function seasonDeleteSummary(seasonId: number) {
+    const s = requireSeason(seasonId);
+    const n = (sql: string) => (db.prepare(sql).get(seasonId) as { n: number }).n;
+    const ath = 'SELECT a.id FROM athletes a JOIN cycles c ON c.id = a.cycle_id WHERE c.season_id = ?';
+    return {
+      season: s,
+      cycles: n('SELECT COUNT(*) AS n FROM cycles WHERE season_id = ?'),
+      athletes: n(`SELECT COUNT(*) AS n FROM (${ath})`),
+      records: {
+        test_points: n(`SELECT COUNT(*) AS n FROM test_points WHERE athlete_id IN (${ath})`),
+        sessions: n(`SELECT COUNT(*) AS n FROM sessions WHERE athlete_id IN (${ath})`),
+        status_entries: n(`SELECT COUNT(*) AS n FROM status_entries WHERE athlete_id IN (${ath})`),
+        imported_series: n(`SELECT COUNT(*) AS n FROM tforce_series WHERE athlete_id IN (${ath})`),
+      },
+    };
+  }
+
+  app.get('/api/seasons/:seasonId/delete-summary', (req, res) => {
+    res.json(seasonDeleteSummary(intParam(req.params.seasonId, 'seasonId')));
+  });
+
+  /** Borrado de una temporada con todos sus ciclos (en cascada). Exige confirmar explícitamente su id y su año. */
+  app.delete('/api/seasons/:seasonId', (req, res) => {
+    const id = intParam(req.params.seasonId, 'seasonId');
+    const s = requireSeason(id);
+    const b = bodyOf(req);
+    if (b.confirm_season_id !== s.id || b.confirm_year !== s.year)
+      throw new HttpError(400, 'Confirmación no válida: indica la temporada y el año que se van a eliminar');
+    const summary = seasonDeleteSummary(id);
+    db.transaction(() => {
+      // Ciclos explícitamente (cascada a deportistas → puntos, parámetros, sesiones, estado y series) y después la temporada.
+      db.prepare('DELETE FROM cycles WHERE season_id = ?').run(id);
+      db.prepare('DELETE FROM seasons WHERE id = ?').run(id);
+    })();
+    res.json({ deleted: summary });
+  });
+
   /** Crear ciclo: numeración propia de cada temporada (1, 2, 3…). */
   app.post('/api/seasons/:seasonId/cycles', (req, res) => {
     const s = requireSeason(intParam(req.params.seasonId, 'seasonId'));

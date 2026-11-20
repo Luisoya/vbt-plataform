@@ -194,6 +194,55 @@ export const MIGRATIONS: Migration[] = [
   },
 ];
 
+MIGRATIONS.push({
+  version: 5,
+  name: 'importaciones por deportista (no exclusivas de una persona)',
+  up: (db) => {
+    // Los duplicados se controlan por registro de deportista (ciclo + ejercicio + persona): reimportar en el mismo
+    // deportista no duplica nada, pero los mismos archivos se pueden importar en otro deportista (p. ej., para probar)
+    // o de nuevo tras borrar el deportista. Se reconstruye la tabla para cambiar sus restricciones únicas.
+    db.exec(`
+      CREATE TABLE tforce_series_new (
+        id               INTEGER PRIMARY KEY AUTOINCREMENT,
+        athlete_id       INTEGER NOT NULL REFERENCES athletes(id) ON DELETE CASCADE,
+        person_id        INTEGER NOT NULL REFERENCES persons(id),
+        exercise         TEXT    NOT NULL CHECK (exercise IN ('squat', 'bench', 'row')),
+        file_name        TEXT    NOT NULL,
+        file_sha256      TEXT    NOT NULL,
+        session_key      TEXT    NOT NULL,
+        session_kind     TEXT    NOT NULL CHECK (session_kind IN ('pre', 'post', 'training')),
+        series_datetime  TEXT    NOT NULL,
+        load_kg          REAL    NOT NULL,
+        rep_count        INTEGER NOT NULL,
+        velocity_type    TEXT    NOT NULL CHECK (velocity_type IN ('VMP', 'VMAX')),
+        best_velocity_ms REAL    NOT NULL,
+        first_velocity_ms REAL   NOT NULL,
+        last_velocity_ms REAL    NOT NULL,
+        role             TEXT    NOT NULL,
+        imported_at      TEXT    NOT NULL,
+        UNIQUE (athlete_id, file_sha256),
+        UNIQUE (athlete_id, series_datetime, load_kg)
+      );
+      INSERT INTO tforce_series_new SELECT id, athlete_id, person_id, exercise, file_name, file_sha256, session_key, session_kind,
+        series_datetime, load_kg, rep_count, velocity_type, best_velocity_ms, first_velocity_ms, last_velocity_ms, role, imported_at
+        FROM tforce_series;
+      DROP TABLE tforce_series;
+      ALTER TABLE tforce_series_new RENAME TO tforce_series;
+      CREATE INDEX idx_tforce_series_athlete ON tforce_series(athlete_id);
+
+      -- Un mismo nombre de T-Force puede recordarse para varias personas.
+      CREATE TABLE person_aliases_new (
+        tforce_name TEXT    NOT NULL,
+        person_id   INTEGER NOT NULL REFERENCES persons(id) ON DELETE CASCADE,
+        PRIMARY KEY (tforce_name, person_id)
+      );
+      INSERT INTO person_aliases_new SELECT tforce_name, person_id FROM person_aliases;
+      DROP TABLE person_aliases;
+      ALTER TABLE person_aliases_new RENAME TO person_aliases;
+    `);
+  },
+});
+
 export const SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;
 
 export interface OpenDbOptions {

@@ -126,9 +126,9 @@ export interface Preview {
   totals: { sessions: number; series: number };
 }
 
-function personAliasOf(db: DB, raw: string): number | null {
-  const r = db.prepare('SELECT person_id FROM person_aliases WHERE tforce_name = ?').get(normKey(raw)) as { person_id: number } | undefined;
-  return r?.person_id ?? null;
+/** ¿Se confirmó ya que los archivos con este nombre son de esta persona? (un nombre puede recordarse para varias personas) */
+function aliasConfirmed(db: DB, raw: string, personId: number): boolean {
+  return !!db.prepare('SELECT 1 FROM person_aliases WHERE tforce_name = ? AND person_id = ?').get(normKey(raw), personId);
 }
 
 function exerciseOf(db: DB, raw: string, overrides: Record<string, ExerciseKey>): ExerciseKey | null {
@@ -145,13 +145,18 @@ function destAthlete(db: DB, a: AthleteInfo, ex: ExerciseKey): number | null {
   return r?.id ?? null;
 }
 
-function seriesKnown(db: DB, personId: number, ex: ExerciseKey, s: ParsedSeries): boolean {
+/**
+ * ¿Esta serie ya está importada en ESTE deportista (ciclo + ejercicio + persona)? Los duplicados se controlan por
+ * deportista de destino: los mismos archivos pueden importarse en otro deportista o de nuevo tras borrarlo.
+ */
+function seriesKnown(db: DB, athleteId: number | null, s: ParsedSeries): boolean {
+  if (athleteId == null) return false;
   return !!db
     .prepare(
-      `SELECT 1 FROM tforce_series WHERE file_sha256 = ?
-        OR (person_id = ? AND exercise = ? AND series_datetime = ? AND abs(load_kg - ?) < 0.000001) LIMIT 1`,
+      `SELECT 1 FROM tforce_series WHERE athlete_id = ?
+        AND (file_sha256 = ? OR (series_datetime = ? AND abs(load_kg - ?) < 0.000001)) LIMIT 1`,
     )
-    .get(s.sha256, personId, ex, s.datetime, s.loadFromName);
+    .get(athleteId, s.sha256, s.datetime, s.loadFromName);
 }
 
 const KIND_LABEL: Record<SessionKind, string> = { pre: 'Pre-test', post: 'Post-test', training: 'Entrenamiento' };
@@ -173,16 +178,13 @@ function buildPreview(db: DB, token: string, st: Stored, decisions: Decisions): 
     };
   else {
     const raw = rawNames[0];
-    const alias = personAliasOf(db, raw);
-    if (alias != null && alias !== a.person_id) {
-      const other = db.prepare('SELECT name FROM persons WHERE id = ?').get(alias) as { name: string } | undefined;
-      personCheck = { ok: false, needsConfirm: false, message: `Los archivos de «${raw}» ya están asociados a otra persona (${other?.name ?? alias}).` };
-    } else if (alias === a.person_id || normName(raw) === normName(a.person_name)) personCheck = { ok: true, needsConfirm: false, message: null };
+    // Nunca se bloquea: si el nombre de los archivos no coincide con el de la ficha, se pregunta.
+    if (aliasConfirmed(db, raw, a.person_id) || normName(raw) === normName(a.person_name)) personCheck = { ok: true, needsConfirm: false, message: null };
     else
       personCheck = {
         ok: !!decisions.personConfirmed,
         needsConfirm: true,
-        message: `Los archivos son de «${raw.replace(/_/g, ' ')}» y la ficha es de «${a.person_name}». Confirma que son la misma persona (se recordará).`,
+        message: `Los archivos son de «${raw.replace(/_/g, ' ')}» y la ficha es de «${a.person_name}». ¿Quieres importarlos en «${a.person_name}»? (se recordará para este deportista)`,
       };
   }
 
@@ -253,12 +255,12 @@ function buildPreview(db: DB, token: string, st: Stored, decisions: Decisions): 
         return;
       }
       Object.assign(view, { best: sum.best, first: sum.first, last: sum.last });
-      if (seriesKnown(db, a.person_id, ex, s)) view.status = 'already';
+      if (seriesKnown(db, dest, s)) view.status = 'already';
       summaries.push(sum);
     });
     if (base.series.some((s) => s.status === 'already')) {
       base.alreadyImported = true;
-      base.blocked = 'Esta sesión ya estaba importada: no se vuelve a guardar.';
+      base.blocked = 'Esta sesión ya está importada en este deportista: no se vuelve a guardar.';
     }
     if (summaries.length === 0) {
       base.blocked ??= 'Ninguna serie de esta sesión se puede interpretar.';

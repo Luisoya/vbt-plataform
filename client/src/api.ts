@@ -48,6 +48,12 @@ export interface CycleDTO {
   season?: SeasonDTO;
 }
 export interface PersonDTO { id: number; name: string }
+export interface SeasonDeleteSummaryDTO {
+  season: SeasonDTO;
+  cycles: number;
+  athletes: number;
+  records: { test_points: number; sessions: number; status_entries: number; imported_series: number };
+}
 export interface DeleteSummaryDTO {
   cycle: { id: number; name: string; number: number };
   season: SeasonDTO;
@@ -161,6 +167,8 @@ export const api = {
   seasons: () => get<SeasonDTO[]>('/api/seasons'),
   createSeason: (year?: number) => mutate<SeasonDTO>('POST', '/api/seasons', year != null ? { year } : {}),
   season: (id: number) => get<SeasonDTO>(`/api/seasons/${id}`),
+  seasonDeleteSummary: (id: number) => get<SeasonDeleteSummaryDTO>(`/api/seasons/${id}/delete-summary`),
+  deleteSeason: (id: number, year: number) => mutate<unknown>('DELETE', `/api/seasons/${id}`, { confirm_season_id: id, confirm_year: year }),
   createCycle: (seasonId: number) => mutate<CycleDTO>('POST', `/api/seasons/${seasonId}/cycles`),
   cycle: (id: number) => get<CycleDTO>(`/api/cycles/${id}`),
   deleteSummary: (id: number) => get<DeleteSummaryDTO>(`/api/cycles/${id}/delete-summary`),

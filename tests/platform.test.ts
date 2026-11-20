@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { strFromU8, unzipSync, zipSync } from 'fflate';
-import { openDb, SCHEMA_VERSION, type DB } from '../server/db.ts';
+import { MIGRATIONS, openDb, SCHEMA_VERSION, type DB } from '../server/db.ts';
 import { createApp } from '../server/app.ts';
 import { normKey, readTForceZip, ZipRejectedError } from '../server/tforce.ts';
 import { exportCycle, parseCsv, restoreCycle } from '../server/export.ts';
@@ -93,6 +93,44 @@ describe('migración de una BD de la versión anterior', () => {
   });
 });
 
+describe('migración v4 → v5 (importaciones por deportista)', () => {
+  it('conserva las series importadas y los alias, y permite el mismo archivo en otro deportista', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vbt-v5-'));
+    const file = path.join(dir, 'vbt.db');
+    const raw = new Database(file);
+    raw.pragma('foreign_keys = OFF');
+    for (const m of MIGRATIONS.filter((x) => x.version <= 4)) m.up(raw);
+    raw.pragma('user_version = 4');
+    raw.exec(`
+      INSERT INTO seasons (id, year, name, created_at) VALUES (1, 2026, 'Temporada 2026', '2026-11-18');
+      INSERT INTO cycles (id, name, created_at, season_id, number) VALUES (1, 'Ciclo de entrenamiento 1', '2026-11-18', 1, 1);
+      INSERT INTO persons (id, name, created_at) VALUES (1, 'Luis', 'x'), (2, 'Luis', 'x');
+      INSERT INTO athletes (id, cycle_id, exercise, name, person_id) VALUES (1, 1, 'squat', 'Luis', 1), (2, 1, 'bench', 'Luis', 2);
+      INSERT INTO tforce_series (athlete_id, person_id, exercise, file_name, file_sha256, session_key, session_kind, series_datetime,
+        load_kg, rep_count, velocity_type, best_velocity_ms, first_velocity_ms, last_velocity_ms, role, imported_at)
+        VALUES (1, 1, 'squat', 'a.xls', 'abc', 'k', 'training', '2026-10-14T09:22:29', 20, 5, 'VMP', 1.53, 1.52, 1.51, 'other', 'x');
+      INSERT INTO person_aliases (tforce_name, person_id) VALUES ('luisdeoya', 1);
+    `);
+    raw.close();
+    const m = openDb(file);
+    expect(m.pragma('user_version', { simple: true })).toBe(SCHEMA_VERSION);
+    expect(m.prepare('SELECT athlete_id, file_sha256, best_velocity_ms FROM tforce_series').all()).toEqual([{ athlete_id: 1, file_sha256: 'abc', best_velocity_ms: 1.53 }]);
+    // El mismo archivo ya puede estar en otro deportista; en el mismo, no.
+    const ins = m.prepare(`INSERT INTO tforce_series (athlete_id, person_id, exercise, file_name, file_sha256, session_key, session_kind, series_datetime,
+        load_kg, rep_count, velocity_type, best_velocity_ms, first_velocity_ms, last_velocity_ms, role, imported_at)
+        VALUES (?, ?, 'squat', 'a.xls', 'abc', 'k', 'training', '2026-10-14T09:22:29', 20, 5, 'VMP', 1.53, 1.52, 1.51, 'other', 'x')`);
+    expect(() => ins.run(2, 2)).not.toThrow();
+    expect(() => ins.run(1, 1)).toThrow(/UNIQUE/);
+    // Un nombre de T-Force puede recordarse para varias personas.
+    m.prepare('INSERT INTO person_aliases (tforce_name, person_id) VALUES (?, ?)').run('luisdeoya', 2);
+    expect(m.prepare('SELECT COUNT(*) AS n FROM person_aliases').get()).toEqual({ n: 2 });
+    expect(m.pragma('foreign_key_check')).toEqual([]);
+    m.close();
+    expect(fs.readdirSync(path.join(dir, 'backups'))).toHaveLength(1);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
 /* ============================== Temporadas y ciclos ============================== */
 
 describe('temporadas y ciclos', () => {
@@ -111,6 +149,29 @@ describe('temporadas y ciclos', () => {
     expect((await request(app).get(`/api/seasons/${s2.id}`)).body.cycles.map((c: { id: number }) => c.id)).toEqual([c1.id, c2.id]);
     const cy = (await request(app).get(`/api/cycles/${c2.id}`)).body;
     expect(cy.season).toMatchObject({ id: s2.id, year: year + 1 });
+  });
+
+  it('eliminar temporada: exige confirmación explícita, borra sus ciclos en cascada y no toca otras temporadas', async () => {
+    const year = new Date().getFullYear();
+    const s2 = (await request(app).post('/api/seasons').send({ year: year + 1 }).expect(201)).body;
+    const c = (await request(app).post(`/api/seasons/${s2.id}/cycles`).expect(201)).body;
+    const a = await addAthlete(c.id, 'squat', { name: 'Ana', new_person: true });
+    await request(app).post(`/api/athletes/${a.id}/tests/pre/points`).send({ load_kg: 40, velocity_ms: 1.2 }).expect(201);
+    await request(app).post(`/api/athletes/${a.id}/sessions`).send({ label_or_date: 'S1', load_kg: 50, v1_ms: 1 }).expect(201);
+    const keep = await addAthlete(1, 'squat', { person_id: a.person_id });
+    const sum = (await request(app).get(`/api/seasons/${s2.id}/delete-summary`)).body;
+    expect(sum).toMatchObject({ cycles: 1, athletes: 1, records: { test_points: 1, sessions: 1 }, season: { id: s2.id, year: year + 1 } });
+    await request(app).delete(`/api/seasons/${s2.id}`).send({}).expect(400);
+    await request(app).delete(`/api/seasons/${s2.id}`).send({ confirm_season_id: s2.id, confirm_year: year }).expect(400);
+    await request(app).delete(`/api/seasons/${s2.id}`).send({ confirm_season_id: s2.id, confirm_year: year + 1 }).expect(200);
+    await request(app).get(`/api/seasons/${s2.id}`).expect(404);
+    await request(app).get(`/api/cycles/${c.id}`).expect(404);
+    for (const t of ['test_points', 'test_params', 'sessions', 'status_entries', 'tforce_series'])
+      expect((db.prepare(`SELECT COUNT(*) AS n FROM ${t} WHERE athlete_id NOT IN (SELECT id FROM athletes)`).get() as { n: number }).n).toBe(0);
+    expect((db.prepare('SELECT COUNT(*) AS n FROM cycles WHERE season_id NOT IN (SELECT id FROM seasons)').get() as { n: number }).n).toBe(0);
+    expect(db.pragma('foreign_key_check')).toEqual([]);
+    expect((await detail(1, 'squat', keep.id)).name).toBe('Ana');
+    expect((await request(app).get('/api/seasons')).body).toHaveLength(1);
   });
 
   it('eliminar ciclo: exige confirmación explícita y borra en cascada sin huérfanos', async () => {
@@ -365,6 +426,35 @@ describe('importación T-Force en la ficha del deportista', () => {
     const bad = await request(app).post(`/api/athletes/${a.id}/tforce/confirm/${prev.token}`).send({ personConfirmed: true, sessions: { [t.key]: { action: 'import', kind: 'pre' } } });
     expect(bad.status).toBe(409);
     expect((await detail(1, 'squat', a.id)).tests.pre.points.map((p: { load_kg: number }) => p.load_kg)).toEqual([30]);
+  });
+
+  it('los mismos datos se pueden importar en otro deportista con el mismo nombre y de nuevo tras borrar el deportista', async () => {
+    const importAll = async (athleteId: number) => {
+      const p = (await request(app).post(`/api/athletes/${athleteId}/tforce/preview`).set('Content-Type', 'application/zip').send(Buffer.from(FIXTURE)).expect(200)).body;
+      expect(p.personCheck).toMatchObject({ needsConfirm: true });
+      expect(p.sessions.some((s: { alreadyImported: boolean }) => s.alreadyImported)).toBe(false);
+      const sessions = Object.fromEntries(p.sessions.map((s: { key: string; date: string; training: { proposal: { series: string[] } } }) => [
+        s.key,
+        s.date === '2026-10-23' ? { action: 'import', mainSeries: s.training.proposal.series } : { action: 'import' },
+      ]));
+      return (await request(app).post(`/api/athletes/${athleteId}/tforce/confirm/${p.token}`).send({ personConfirmed: true, sessions }).expect(200)).body;
+    };
+    const a = await addAthlete(1, 'squat', { name: 'Luis', new_person: true });
+    expect((await importAll(a.id)).imported).toHaveLength(6);
+    // Otro deportista con el mismo nombre (otra persona, p. ej., para probar): se vuelve a preguntar y se importa.
+    const b = await addAthlete(2, 'squat', { name: 'Luis', new_person: true });
+    expect((await importAll(b.id)).imported).toHaveLength(6);
+    expect(count('tforce_series')).toBe(94);
+    // Borrar el deportista y volver a importar los mismos archivos.
+    await request(app).delete(`/api/athletes/${a.id}`).expect(204);
+    expect(count('tforce_series')).toBe(47);
+    const a2 = await addAthlete(1, 'squat', { person_id: a.person_id });
+    const p = (await request(app).post(`/api/athletes/${a2.id}/tforce/preview`).set('Content-Type', 'application/zip').send(Buffer.from(FIXTURE)).expect(200)).body;
+    expect(p.personCheck.ok).toBe(true); // misma persona: su confirmación se recordó
+    expect(p.sessions.every((s: { alreadyImported: boolean }) => !s.alreadyImported)).toBe(true);
+    // En b, que ya los tiene, siguen sin duplicarse.
+    const pb = (await request(app).post(`/api/athletes/${b.id}/tforce/preview`).set('Content-Type', 'application/zip').send(Buffer.from(FIXTURE)).expect(200)).body;
+    expect(pb.sessions.every((s: { alreadyImported: boolean }) => s.alreadyImported)).toBe(true);
   });
 
   it('ejercicio desconocido: se pregunta y se recuerda; rechaza archivos de varios deportistas', async () => {
