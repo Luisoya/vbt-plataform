@@ -243,6 +243,40 @@ MIGRATIONS.push({
   },
 });
 
+MIGRATIONS.push({
+  version: 6,
+  name: 'repeticiones individuales de las series T-Force (v2.1)',
+  up: (db) => {
+    // Sesión (session_key) → Serie (tforce_series, con su orden) → Repetición (tforce_reps) → Medición (VMP, VMAX, potencia).
+    // Se guardan VMP y VMAX en bruto; la variable que se usa la decide SIEMPRE el ejercicio (shared/exercises.ts).
+    // Las series importadas antes de esta versión no tienen repeticiones: no se inventan (se muestran «sin detalle»).
+    db.exec(`
+      CREATE TABLE tforce_reps (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        series_id   INTEGER NOT NULL REFERENCES tforce_series(id) ON DELETE CASCADE,
+        rep_number  INTEGER NOT NULL CHECK (rep_number >= 1),
+        load_kg     REAL    NOT NULL,
+        vmp_ms      REAL,
+        vmax_ms     REAL,
+        mean_propulsive_power_w REAL,
+        UNIQUE (series_id, rep_number)
+      );
+      CREATE INDEX idx_tforce_reps_series ON tforce_reps(series_id);
+      ALTER TABLE tforce_series ADD COLUMN series_order INTEGER;
+      ALTER TABLE tforce_series ADD COLUMN source_folder TEXT;
+    `);
+    // Orden de cada serie dentro de su sesión según la hora del archivo (lo único que T-Force deja en el nombre).
+    db.exec(`
+      UPDATE tforce_series SET series_order = (
+        SELECT COUNT(*) FROM tforce_series t2
+         WHERE t2.athlete_id = tforce_series.athlete_id AND t2.session_key = tforce_series.session_key
+           AND (t2.series_datetime < tforce_series.series_datetime
+                OR (t2.series_datetime = tforce_series.series_datetime AND t2.id <= tforce_series.id))
+      );
+    `);
+  },
+});
+
 export const SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;
 
 export interface OpenDbOptions {

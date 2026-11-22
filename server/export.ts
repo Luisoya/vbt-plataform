@@ -9,10 +9,6 @@ import { SCHEMA_VERSION } from './db.ts';
 import { EXERCISES, type ExerciseKey, type TestKey } from '../shared/exercises.ts';
 import {
   effortIndex,
-  estimateOneRM,
-  linearFit,
-  linearStatusReference,
-  percentTable,
   rowPercentTable,
   rowStatusReference,
   statusDifferencePercent,
@@ -20,10 +16,11 @@ import {
   ROW_EQUATION,
   PERCENTS,
 } from '../shared/calc.ts';
+import { loadVelocityCurve, type LoadVelocityCurve } from '../shared/curve.ts';
 
 export const EXPORT_FORMAT = 'vbt-cycle-export';
 export const EXPORT_FORMAT_VERSION = 1;
-export const CALC_VERSION = '2026-11-20';
+export const CALC_VERSION = '2026-11-22';
 
 type Row = Record<string, string | number | null>;
 
@@ -62,7 +59,8 @@ export function parseCsv(text: string): Record<string, string>[] {
 
 const COLS = {
   athletes: ['athlete_id', 'person_id', 'person_name', 'exercise', 'name', 'velocity_type'],
-  test: ['athlete_id', 'test', 'v1rm_ms', 'one_rm_kg', 'source', 'source_detail', 'model', 'a', 'b', 'r2', 'one_rm_estimated_kg', 'equation'],
+  test: ['athlete_id', 'test', 'v1rm_ms', 'one_rm_kg', 'source', 'source_detail', 'model', 'a', 'b', 'r2', 'one_rm_estimated_kg', 'equation', 'c',
+    'r2_adj', 'compared_poly_a', 'compared_poly_b', 'compared_poly_c', 'compared_poly_r2', 'compared_poly_r2_adj', 'compared_f_p_value', 'best_model_by_criterion'],
   intensities: ['athlete_id', 'test', 'percent', 'velocity_ms', 'load_kg'],
   points: ['point_id', 'athlete_id', 'test', 'position', 'load_kg', 'velocity_ms', 'velocity_type', 'source', 'source_series_id'],
   tracking: [
@@ -76,7 +74,9 @@ const COLS = {
   series: [
     'series_id', 'athlete_id', 'person_id', 'exercise', 'file_name', 'file_sha256', 'session_key', 'session_kind', 'series_datetime',
     'load_kg', 'rep_count', 'velocity_type', 'best_velocity_ms', 'first_velocity_ms', 'last_velocity_ms', 'role', 'imported_at',
+    'series_order', 'source_folder',
   ],
+  reps: ['rep_id', 'series_id', 'rep_number', 'load_kg', 'vmp_ms', 'vmax_ms', 'mean_propulsive_power_w'],
 } as const;
 
 /** Genera el ZIP de exportación de un ciclo. */
@@ -97,12 +97,13 @@ export function exportCycle(db: DB, cycleId: number): { fileName: string; data: 
   const tracking: Row[] = [];
   const status: Row[] = [];
   const series: Row[] = [];
+  const reps: Row[] = [];
 
   for (const a of athletes) {
     const vt = EXERCISES[a.exercise].velocityVariable;
     athletesCsv.push({ athlete_id: a.id, person_id: a.person_id, person_name: a.person_name, exercise: a.exercise, name: a.name, velocity_type: vt });
     const pts = db.prepare('SELECT * FROM test_points WHERE athlete_id = ? ORDER BY test, position, id').all(a.id) as Array<Record<string, number | string | null>>;
-    let preFitCtx: { fit: ReturnType<typeof linearFit>; oneRm: number | null } | null = null;
+    let preFitCtx: { curve: LoadVelocityCurve | null; oneRm: number | null } | null = null;
     for (const t of ['pre', 'post'] as TestKey[]) {
       const p = db.prepare('SELECT * FROM test_params WHERE athlete_id = ? AND test = ?').get(a.id, t) as
         | { v1rm_ms: number | null; one_rm_kg: number | null; source: string; source_detail: string | null }
@@ -121,18 +122,38 @@ export function exportCycle(db: DB, cycleId: number): { fileName: string; data: 
           source_series_id: x.source_series_id as number | null,
         });
       const base: Row = { athlete_id: a.id, test: t, v1rm_ms: p?.v1rm_ms ?? null, one_rm_kg: p?.one_rm_kg ?? null, source: p?.source ?? 'manual', source_detail: p?.source_detail ?? null };
-      const fit = linearFit(tp.map((x) => ({ load: x.load_kg as number | null, velocity: x.velocity_ms as number | null })));
+      let curve: LoadVelocityCurve | null = null;
       if (EXERCISES[a.exercise].model === 'linear') {
-        const rm = estimateOneRM(fit, p?.v1rm_ms ?? null);
+        // Curva con el modelo seleccionado (mayor R² ajustado): el mismo cálculo que la interfaz (shared/curve.ts).
+        curve = loadVelocityCurve(tp.map((x) => ({ load: x.load_kg as number | null, velocity: x.velocity_ms as number | null })), p?.v1rm_ms ?? null);
+        const sf = curve.fit;
+        const rm = curve.oneRM;
         Object.assign(base, {
-          model: 'linear',
-          a: fit.ok ? fit.a : null,
-          b: fit.ok ? fit.b : null,
-          r2: fit.ok ? fit.r2 : null,
+          model: curve.model,
+          a: sf ? sf.coef[0] : null,
+          b: sf ? sf.coef[1] : null,
+          c: sf && curve.model === 'poly2' ? sf.coef[2] : null,
+          r2: sf ? sf.r2 : null,
           one_rm_estimated_kg: rm,
-          equation: fit.ok ? `${vt} = ${fit.a} + (${fit.b}) * carga_kg` : null,
+          equation: !sf
+            ? null
+            : curve.model === 'poly2'
+              ? `${vt} = ${sf.coef[0]} + (${sf.coef[1]}) * carga_kg + (${sf.coef[2]}) * carga_kg^2`
+              : `${vt} = ${sf.coef[0]} + (${sf.coef[1]}) * carga_kg`,
         });
-        for (const r of percentTable(fit, rm)) intensities.push({ athlete_id: a.id, test: t, percent: r.percent, velocity_ms: r.velocity, load_kg: r.load });
+        // Datos de la comparación de modelos.
+        const cmp = curve.comparison;
+        Object.assign(base, {
+          r2_adj: cmp.linear?.r2adj ?? null,
+          compared_poly_a: cmp.poly?.coef[0] ?? null,
+          compared_poly_b: cmp.poly?.coef[1] ?? null,
+          compared_poly_c: cmp.poly?.coef[2] ?? null,
+          compared_poly_r2: cmp.poly?.r2 ?? null,
+          compared_poly_r2_adj: cmp.poly?.r2adj ?? null,
+          compared_f_p_value: cmp.fTest?.p ?? null,
+          best_model_by_criterion: cmp.linear ? cmp.selected : null,
+        });
+        for (const r of curve.table) intensities.push({ athlete_id: a.id, test: t, percent: r.percent, velocity_ms: r.velocity, load_kg: r.load });
       } else {
         Object.assign(base, {
           model: 'row-fixed',
@@ -145,7 +166,7 @@ export function exportCycle(db: DB, cycleId: number): { fileName: string; data: 
         for (const r of rowPercentTable(p?.one_rm_kg ?? null)) intensities.push({ athlete_id: a.id, test: t, percent: r.percent, velocity_ms: r.velocity, load_kg: r.load });
       }
       tests[t].push(base);
-      if (t === 'pre') preFitCtx = { fit, oneRm: p?.one_rm_kg ?? null };
+      if (t === 'pre') preFitCtx = { curve, oneRm: p?.one_rm_kg ?? null };
     }
     const ss = db.prepare('SELECT * FROM sessions WHERE athlete_id = ? ORDER BY position, id').all(a.id) as Array<Record<string, number | string | null>>;
     for (const s of ss)
@@ -168,7 +189,7 @@ export function exportCycle(db: DB, cycleId: number): { fileName: string; data: 
     for (const e of st) {
       const ref =
         EXERCISES[a.exercise].model === 'linear'
-          ? linearStatusReference(preFitCtx!.fit, e.load_kg as number)
+          ? preFitCtx!.curve!.statusReference(e.load_kg as number)
           : rowStatusReference(e.load_kg as number, preFitCtx!.oneRm);
       status.push({
         entry_id: e.id as number,
@@ -184,7 +205,11 @@ export function exportCycle(db: DB, cycleId: number): { fileName: string; data: 
       });
     }
     const sr = db.prepare('SELECT * FROM tforce_series WHERE athlete_id = ? ORDER BY series_datetime').all(a.id) as Array<Record<string, number | string | null>>;
-    for (const s of sr) series.push({ ...(s as Row), series_id: s.id as number });
+    for (const s of sr) {
+      series.push({ ...(s as Row), series_id: s.id as number });
+      const rr = db.prepare('SELECT * FROM tforce_reps WHERE series_id = ? ORDER BY rep_number').all(s.id) as Array<Record<string, number | null>>;
+      for (const r of rr) reps.push({ ...(r as Row), rep_id: r.id as number });
+    }
   }
 
   const files: Record<string, string> = {
@@ -196,6 +221,7 @@ export function exportCycle(db: DB, cycleId: number): { fileName: string; data: 
     'tracking.csv': toCsv([...COLS.tracking], tracking),
     'athlete_status.csv': toCsv([...COLS.status], status),
     'loads_velocities.csv': toCsv([...COLS.series], series),
+    'repetitions.csv': toCsv([...COLS.reps], reps),
   };
   const manifest = {
     format: EXPORT_FORMAT,
@@ -208,8 +234,8 @@ export function exportCycle(db: DB, cycleId: number): { fileName: string; data: 
     csv: { encoding: 'utf-8', separator: ',', decimal: '.', newline: 'CRLF' },
     intensity_percents: [...PERCENTS],
     formulas: {
-      squat: { velocity: 'VMP', model: 'linear', description: 'Recta individual V = a + b·carga (mínimos cuadrados); 1RM = (V1RM − a)/b; carga del X % = X/100 · 1RM.', default_v1rm_ms: EXERCISES.squat.defaultV1rm },
-      bench: { velocity: 'VMP', model: 'linear', description: 'Recta individual V = a + b·carga (mínimos cuadrados); 1RM = (V1RM − a)/b; carga del X % = X/100 · 1RM.', default_v1rm_ms: EXERCISES.bench.defaultV1rm },
+      squat: { velocity: 'VMP', model: 'selected', description: 'Curva individual con el modelo seleccionado (mayor R² ajustado; empate → lineal): lineal V = a + b·carga o polinómico V = a + b·carga + c·carga² (columna model). 1RM = carga en la que la curva alcanza la V1RM (rama decreciente); carga del X % = X/100 · 1RM; velocidad del X % sobre la curva.', default_v1rm_ms: EXERCISES.squat.defaultV1rm },
+      bench: { velocity: 'VMP', model: 'selected', description: 'Curva individual con el modelo seleccionado (mayor R² ajustado; empate → lineal): lineal V = a + b·carga o polinómico V = a + b·carga + c·carga² (columna model). 1RM = carga en la que la curva alcanza la V1RM (rama decreciente); carga del X % = X/100 · 1RM; velocidad del X % sobre la curva.', default_v1rm_ms: EXERCISES.bench.defaultV1rm },
       row: {
         velocity: 'VMAX',
         model: 'row-fixed',
@@ -219,9 +245,11 @@ export function exportCycle(db: DB, cycleId: number): { fileName: string; data: 
       },
       tracking: 'V1 = repetición más rápida de la 1.ª serie principal; V2 = última repetición de esa serie; %pérdida = (V1 − V2)/V1·100; índice de esfuerzo = V1 · %pérdida.',
       status: 'Diferencia (%) = (velocidad actual − referencia del Pre-test)/referencia · 100, sin extrapolar.',
+      repetitions: 'repetitions.csv: una fila por repetición importada de T-Force (hoja SUBIDAS) con VMP y VMAX en bruto; la variable que usa cada ejercicio es la indicada en athletes.csv (velocity_type). Pérdida de velocidad de la repetición = (Vmáx de la serie − V)/Vmáx de la serie · 100.',
+      model_comparison: 'Sentadilla y banca: lineal frente a polinómico de 2.º grado con los mismos pares; se selecciona el de mayor R² ajustado (empate → lineal) y es el que usan 1RM, tablas, seguimiento y estado.',
     },
     files: Object.keys(files),
-    counts: { athletes: athletesCsv.length, points: points.length, tracking: tracking.length, status: status.length, series: series.length },
+    counts: { athletes: athletesCsv.length, points: points.length, tracking: tracking.length, status: status.length, series: series.length, repetitions: reps.length },
   };
   const zip = zipSync({ 'manifest.json': strToU8(JSON.stringify(manifest, null, 2)), ...Object.fromEntries(Object.entries(files).map(([k, v]) => [k, strToU8(v)])) });
   const fileName = `ciclo-${cycle.year}-${cycle.number}.zip`;
@@ -264,14 +292,22 @@ export function restoreCycle(db: DB, zip: Uint8Array): number {
       const info = db
         .prepare(
           `INSERT INTO tforce_series (athlete_id, person_id, exercise, file_name, file_sha256, session_key, session_kind, series_datetime, load_kg, rep_count,
-             velocity_type, best_velocity_ms, first_velocity_ms, last_velocity_ms, role, imported_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             velocity_type, best_velocity_ms, first_velocity_ms, last_velocity_ms, role, imported_at, series_order, source_folder)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           athleteMap.get(s.athlete_id), personMap.get(s.person_id), s.exercise, s.file_name, s.file_sha256, s.session_key, s.session_kind, s.series_datetime,
           num(s.load_kg), num(s.rep_count), s.velocity_type, num(s.best_velocity_ms), num(s.first_velocity_ms), num(s.last_velocity_ms), s.role, s.imported_at,
+          num(s.series_order), str(s.source_folder),
         );
       seriesMap.set(s.series_id, Number(info.lastInsertRowid));
     }
+    // repetitions.csv solo existe en exportaciones v2.1 o posteriores.
+    if (files['repetitions.csv'])
+      for (const r of csv('repetitions.csv'))
+        db.prepare('INSERT INTO tforce_reps (series_id, rep_number, load_kg, vmp_ms, vmax_ms, mean_propulsive_power_w) VALUES (?, ?, ?, ?, ?, ?)').run(
+          seriesMap.get(r.series_id), num(r.rep_number), num(r.load_kg), num(r.vmp_ms), num(r.vmax_ms), num(r.mean_propulsive_power_w),
+        );
     const sid = (v: string) => (v ? seriesMap.get(v) ?? null : null);
     for (const name of ['pretest.csv', 'posttest.csv'])
       for (const t of csv(name))

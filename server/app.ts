@@ -8,6 +8,7 @@ import { markManualEdit, syncTransferFrom, syncTransferInto } from './transfer.t
 import { confirmImport, ImportError, previewImport, refreshPreview, type Decisions } from './importer.ts';
 import { MAX_ZIP_BYTES, normName, ZipRejectedError } from './tforce.ts';
 import { exportCycle } from './export.ts';
+import { loadVelocityCurve } from '../shared/curve.ts';
 
 class HttpError extends Error {
   constructor(
@@ -55,6 +56,15 @@ function optString(body: Record<string, unknown>, key: string): string | undefin
 function bodyOf(req: Request): Record<string, unknown> {
   const b = req.body;
   return b && typeof b === 'object' && !Array.isArray(b) ? (b as Record<string, unknown>) : {};
+}
+
+/** Nombre obligatorio para renombrar temporadas y ciclos: texto sin espacios sobrantes, 1–80 caracteres. */
+export const MAX_NAME_LENGTH = 80;
+function requiredName(body: Record<string, unknown>): string {
+  const name = (optString(body, 'name') ?? '').trim().replace(/\s+/g, ' ');
+  if (!name) throw new HttpError(400, 'El nombre es obligatorio');
+  if (name.length > MAX_NAME_LENGTH) throw new HttpError(400, `El nombre no puede superar ${MAX_NAME_LENGTH} caracteres`);
+  return name;
 }
 
 interface AthleteRow {
@@ -205,6 +215,14 @@ export function createApp(db: DB) {
     res.json({ ...s, cycles: q.cyclesOfSeason.all(s.id) });
   });
 
+  /** Renombrar una temporada: solo cambia el nombre (el año y sus ciclos no se modifican). */
+  app.patch('/api/seasons/:seasonId', (req, res) => {
+    const s = requireSeason(intParam(req.params.seasonId, 'seasonId'));
+    const name = requiredName(bodyOf(req));
+    db.prepare('UPDATE seasons SET name = ? WHERE id = ?').run(name, s.id);
+    res.json(requireSeason(s.id));
+  });
+
   function seasonDeleteSummary(seasonId: number) {
     const s = requireSeason(seasonId);
     const n = (sql: string) => (db.prepare(sql).get(seasonId) as { n: number }).n;
@@ -259,6 +277,14 @@ export function createApp(db: DB) {
 
   app.get('/api/cycles/:cycleId', (req, res) => {
     res.json(cycleDto(intParam(req.params.cycleId, 'cycleId')));
+  });
+
+  /** Renombrar un ciclo: solo cambia el nombre (número, temporada, deportistas y datos no se modifican). */
+  app.patch('/api/cycles/:cycleId', (req, res) => {
+    const c = requireCycle(intParam(req.params.cycleId, 'cycleId'));
+    const name = requiredName(bodyOf(req));
+    db.prepare('UPDATE cycles SET name = ? WHERE id = ?').run(name, c.id);
+    res.json(cycleDto(c.id));
   });
 
   function deleteSummary(cycleId: number) {
@@ -474,6 +500,50 @@ export function createApp(db: DB) {
     res.json(q.session.get(id, a.id));
   });
 
+  /**
+   * Detalle de una sesión del seguimiento (v2.1, carga diferida al desplegarla): todas sus series en orden real
+   * con sus repeticiones. Solo se envía la velocidad del ejercicio (VMP en sentadilla y banca, VMAX en remo).
+   */
+  app.get('/api/athletes/:athleteId/sessions/:sessionId/detail', (req, res) => {
+    const a = requireAthlete(intParam(req.params.athleteId, 'athleteId'));
+    const id = intParam(req.params.sessionId, 'sessionId');
+    const s = db.prepare('SELECT id, source, source_series_id FROM sessions WHERE id = ? AND athlete_id = ?').get(id, a.id) as
+      | { id: number; source: string; source_series_id: number | null }
+      | undefined;
+    if (!s) throw new HttpError(404, 'Sesión no encontrada para este deportista');
+    const vt = EXERCISES[a.exercise].velocityVariable;
+    const none = (reason: string) => res.json({ session_id: s.id, velocity_type: vt, has_detail: false, reason, order_uncertain: false, series: [] });
+    if (s.source !== 'tforce') return none('Sesión registrada manualmente: solo se conservan los valores resumidos (carga, V1 y V2).');
+    const ref = s.source_series_id
+      ? (db.prepare('SELECT session_key FROM tforce_series WHERE id = ? AND athlete_id = ?').get(s.source_series_id, a.id) as { session_key: string } | undefined)
+      : undefined;
+    if (!ref) return none('No se encuentran las series de origen de esta sesión importada.');
+    const series = db
+      .prepare(
+        `SELECT id, series_order, series_datetime, file_name, source_folder, load_kg, rep_count, role, session_kind
+           FROM tforce_series WHERE athlete_id = ? AND session_key = ? ORDER BY series_datetime, id`,
+      )
+      .all(a.id, ref.session_key) as Array<Record<string, unknown> & { id: number; series_datetime: string }>;
+    const repsQ = db.prepare(
+      `SELECT rep_number, load_kg, ${vt === 'VMP' ? 'vmp_ms' : 'vmax_ms'} AS velocity_ms FROM tforce_reps WHERE series_id = ? ORDER BY rep_number`,
+    );
+    const out = series.map((x, i) => {
+      const reps = repsQ.all(x.id) as Array<{ rep_number: number; load_kg: number; velocity_ms: number | null }>;
+      return { ...x, series_order: (x.series_order as number | null) ?? i + 1, has_reps: reps.length > 0, reps };
+    });
+    const hasDetail = out.some((x) => x.has_reps);
+    const datetimes = series.map((x) => x.series_datetime);
+    res.json({
+      session_id: s.id,
+      velocity_type: vt,
+      has_detail: hasDetail,
+      reason: hasDetail ? null : 'Sesión importada antes de la versión 2.1: solo se conservan los valores resumidos de cada serie (sin repeticiones individuales).',
+      // El orden se determina por la hora del archivo; si dos series comparten hora exacta, no se puede asegurar.
+      order_uncertain: new Set(datetimes).size !== datetimes.length,
+      series: out,
+    });
+  });
+
   app.delete('/api/athletes/:athleteId/sessions/:sessionId', (req, res) => {
     const a = requireAthlete(intParam(req.params.athleteId, 'athleteId'));
     const info = q.deleteSession.run(intParam(req.params.sessionId, 'sessionId'), a.id);
@@ -500,6 +570,70 @@ export function createApp(db: DB) {
   app.post('/api/athletes/:athleteId/tforce/confirm/:token', (req, res) => {
     const a = requireAthlete(intParam(req.params.athleteId, 'athleteId'));
     res.json(confirmImport(db, a.id, String(req.params.token), bodyOf(req) as Decisions));
+  });
+
+  /* ---------- Análisis científico (v2.1) ----------
+   * Devuelve los datos REALES de un único ejercicio (nunca se mezclan ejercicios): deportistas con su contexto
+   * (persona, ciclo, temporada y 1RM del Pre-test), series y repeticiones importadas de T-Force, y sesiones del
+   * seguimiento (importadas y manuales). Solo se envía la velocidad del ejercicio (VMP o VMAX). Los cálculos
+   * estadísticos se hacen en el cliente con shared/stats.ts, sobre estos datos y sin modificarlos.
+   */
+  app.get('/api/analysis/data', (req, res) => {
+    const ex = exerciseParam(req.query.exercise as string | undefined);
+    const vt = EXERCISES[ex].velocityVariable;
+    const athletes = db
+      .prepare(
+        `SELECT a.id AS athlete_id, a.person_id, p.name AS person_name, c.id AS cycle_id, c.name AS cycle_name,
+                s.id AS season_id, s.name AS season_name
+           FROM athletes a JOIN persons p ON p.id = a.person_id JOIN cycles c ON c.id = a.cycle_id JOIN seasons s ON s.id = c.season_id
+          WHERE a.exercise = ? ORDER BY s.year, c.number, p.name`,
+      )
+      .all(ex) as Array<Record<string, unknown> & { athlete_id: number }>;
+    const withRm = athletes.map((a) => {
+      const prm = db.prepare("SELECT v1rm_ms, one_rm_kg FROM test_params WHERE athlete_id = ? AND test = 'pre'").get(a.athlete_id) as
+        | { v1rm_ms: number | null; one_rm_kg: number | null }
+        | undefined;
+      let oneRm: number | null = null;
+      let src: string | null = null;
+      if (EXERCISES[ex].model === 'row-fixed') {
+        oneRm = prm?.one_rm_kg ?? null;
+        src = oneRm != null ? '1RM medido del Pre-test' : null;
+      } else {
+        const pts = db.prepare("SELECT load_kg, velocity_ms FROM test_points WHERE athlete_id = ? AND test = 'pre'").all(a.athlete_id) as Array<{
+          load_kg: number | null;
+          velocity_ms: number | null;
+        }>;
+        // Mismo modelo seleccionado que la ficha del Pre-test (shared/curve.ts).
+        const curve = loadVelocityCurve(pts.map((p) => ({ load: p.load_kg, velocity: p.velocity_ms })), prm?.v1rm_ms ?? null);
+        oneRm = curve.oneRM;
+        const modelName = curve.model === 'poly2' ? 'la curva polinómica' : 'la recta';
+        src = oneRm != null ? `1RM estimado con ${modelName} del Pre-test y V1RM = ${prm?.v1rm_ms} m/s` : null;
+      }
+      return { ...a, one_rm_pre_kg: oneRm, one_rm_source: src };
+    });
+    const series = db
+      .prepare(
+        `SELECT t.id AS series_id, t.athlete_id, t.session_key, t.session_kind, t.series_datetime, t.series_order, t.load_kg, t.rep_count,
+                t.role, t.file_name
+           FROM tforce_series t JOIN athletes a ON a.id = t.athlete_id WHERE a.exercise = ? ORDER BY t.series_datetime, t.id`,
+      )
+      .all(ex);
+    const reps = db
+      .prepare(
+        `SELECT r.id AS rep_id, r.series_id, r.rep_number, r.load_kg, ${vt === 'VMP' ? 'r.vmp_ms' : 'r.vmax_ms'} AS velocity_ms,
+                r.mean_propulsive_power_w AS power_w
+           FROM tforce_reps r JOIN tforce_series t ON t.id = r.series_id JOIN athletes a ON a.id = t.athlete_id
+          WHERE a.exercise = ? ORDER BY r.series_id, r.rep_number`,
+      )
+      .all(ex);
+    const sessions = db
+      .prepare(
+        `SELECT s.id AS session_id, s.athlete_id, s.label_or_date, s.session_datetime, s.load_kg, s.v1_ms, s.v2_ms, s.source,
+                (SELECT t.session_key FROM tforce_series t WHERE t.id = s.source_series_id) AS session_key
+           FROM sessions s JOIN athletes a ON a.id = s.athlete_id WHERE a.exercise = ? ORDER BY s.athlete_id, s.position, s.id`,
+      )
+      .all(ex);
+    res.json({ exercise: ex, velocity_type: vt, athletes: withRm, series, reps, sessions });
   });
 
   app.use('/api', (_req, _res, next) => next(new HttpError(404, 'Ruta no encontrada')));

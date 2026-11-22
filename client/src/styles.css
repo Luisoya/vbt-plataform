@@ -142,3 +142,42 @@ a.btn.red:hover, button.btn.red:hover { filter: brightness(0.94); }
 tr.row-muted td { color: var(--muted); }
 .check { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; margin: 8px 0; }
 .ok { background: #e3f5ec; border: 1px solid #bfe5d1; color: #0d6b41; border-radius: 8px; padding: 10px 12px; font-size: 12.5px; margin-bottom: 12px; }
+
+/* ---------- v2.1: renombrar temporadas y ciclos ---------- */
+.rename { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.rename input[type='text'] { width: min(420px, 100%); font-size: 18px; font-weight: 600; }
+button.btn.small { padding: 4px 10px; font-size: 12px; font-weight: 500; }
+
+/* ---------- v2.1: comparación de modelos ---------- */
+.model-cmp { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 12px; }
+.model-head { display: flex; gap: 18px; flex-wrap: wrap; font-size: 13px; margin-bottom: 8px; }
+.model-cmp table td, .model-cmp table th { font-size: 12px; padding: 5px 6px; }
+tr.row-selected td { background: var(--accent-soft); }
+.model-reasons { margin: 8px 0 0; padding-left: 18px; }
+.model-reasons li { margin: 2px 0; }
+
+/* ---------- v2.1: detalle de sesiones T-Force ---------- */
+button.x.expand { font-size: 13px; color: var(--accent); }
+button.x.expand:hover { background: var(--accent-soft); color: var(--accent); }
+tr.detail-row > td { background: #fafbfc; padding: 12px 14px 16px; }
+.session-detail { display: flex; flex-direction: column; gap: 12px; align-items: flex-start; }
+.series-block { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; width: 100%; }
+.series-head { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; font-size: 13px; margin-bottom: 8px; }
+.series-grid { display: grid; grid-template-columns: minmax(260px, 380px) 1fr; gap: 16px; align-items: start; }
+.series-block table td, .series-block table th { font-size: 12px; padding: 4px 6px; }
+.chartbox.small { height: 220px; min-width: 0; }
+.detail-empty { color: var(--muted); font-size: 12.5px; padding: 6px 2px; }
+.muted-small { color: var(--muted); font-size: 11.5px; }
+@media (max-width: 900px) { .series-grid { grid-template-columns: 1fr; } }
+
+/* ---------- v2.1: análisis científico ---------- */
+.navlink { font-size: 13px; font-weight: 600; color: var(--accent); text-decoration: none; padding: 6px 10px; border-radius: 8px; }
+.navlink:hover { background: var(--accent-soft); }
+.analysis-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 12px; }
+.analysis-controls label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); font-weight: 500; }
+.analysis-controls select, .filter input[type='date'] { font: inherit; padding: 7px 8px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); }
+.analysis-filters { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+.filter { border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; margin: 0; display: flex; flex-direction: column; gap: 4px; max-height: 170px; overflow-y: auto; min-width: 160px; }
+.filter legend { font-size: 12px; font-weight: 600; color: var(--muted); padding: 0 4px; }
+.check-inline { display: flex; gap: 6px; align-items: center; font-size: 12.5px; }
+.detail-sticky { position: sticky; left: 14px; }

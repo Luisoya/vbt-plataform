@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api, type CycleDTO } from '../api.ts';
 import { Loading, NotFound, Shell, cycleCrumbs } from '../App.tsx';
 import { EXERCISES, EXERCISE_KEYS } from '../../../shared/exercises.ts';
+import { InlineRename } from '../components/InlineRename.tsx';
 
 export function CyclePage() {
   const cycleId = Number(useParams().cycleId);
@@ -45,7 +46,14 @@ export function CyclePage() {
   return (
     <Shell crumbs={cycleCrumbs(cycle)}>
       <div className="subtabs-row" style={{ marginBottom: 4 }}>
-        <h2 style={{ margin: 0 }}>{cycle.name}</h2>
+        <InlineRename
+          value={cycle.name}
+          label="Nombre del ciclo"
+          onSave={async (name) => {
+            const c = await api.renameCycle(cycle.id, name);
+            setCycle((cur) => (cur ? { ...cur, name: c.name } : cur));
+          }}
+        />
         <a className="btn red" href={api.exportUrl(cycle.id)} download style={{ marginLeft: 'auto' }}>
           EXPORTAR CICLO
         </a>

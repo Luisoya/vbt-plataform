@@ -73,15 +73,33 @@ export function LoadVelocityChart({
   vt,
   label,
   reference,
+  extraLine,
 }: {
   curve: ChartCurve;
   vt: string;
   label?: string;
   reference?: ChartCurve & { label: string };
+  /** Curva adicional (p. ej., el modelo polinómico de la comparación), dibujada solo en el rango observado. */
+  extraLine?: { label: string; data: { x: number; y: number }[] } | null;
 }) {
   const datasets = [
     ...curveDatasets(curve, reference ? (label ?? '') : '', 'main'),
     ...(reference ? curveDatasets(reference, reference.label, 'reference') : []),
+    ...(extraLine
+      ? [
+          {
+            type: 'line',
+            label: extraLine.label,
+            data: extraLine.data,
+            borderColor: POS,
+            borderWidth: 2,
+            pointRadius: 0,
+            pointHitRadius: 0,
+            tension: 0,
+            order: 3,
+          },
+        ]
+      : []),
   ];
   return (
     <Chart
@@ -240,6 +258,145 @@ export function V1V2Chart({ points, vt }: { points: V1V2Point[]; vt: string }) {
                 return `${p.label}${p.load != null ? ` · ${fmt(p.load, 1)} kg` : ''}`;
               },
               label: (c) => `${c.dataset.label}: ${fmt(c.parsed.y, 3)} m/s`,
+            },
+          },
+        },
+      }}
+    />
+  );
+}
+
+/* ---------- v2.1: evolución de la velocidad dentro de una serie ---------- */
+/**
+ * Una serie: eje X = nº de repetición (orden real), eje Y = velocidad del ejercicio (VMP o VMAX).
+ * Se dibujan TODOS los valores originales (sin suavizar); la repetición más rápida (referencia, 0 %) se resalta.
+ */
+export function RepChart({
+  reps,
+  losses,
+  bestIndex,
+  vt,
+}: {
+  reps: { rep_number: number; velocity_ms: number | null }[];
+  losses: (number | null)[];
+  bestIndex: number | null;
+  vt: string;
+}) {
+  return (
+    <Chart
+      type="line"
+      data={{
+        labels: reps.map((r) => String(r.rep_number)),
+        datasets: [
+          {
+            label: `${vt} (m/s)`,
+            data: reps.map((r) => r.velocity_ms),
+            borderColor: INK,
+            borderWidth: 1.5,
+            tension: 0,
+            spanGaps: false,
+            pointRadius: reps.map((_, i) => (i === bestIndex ? 7 : 4)),
+            pointBackgroundColor: reps.map((_, i) => (i === bestIndex ? ACCENT : INK)),
+            pointBorderColor: reps.map((_, i) => (i === bestIndex ? ACCENT : INK)),
+          },
+        ],
+      }}
+      options={{
+        maintainAspectRatio: false,
+        animation: false,
+        scales: {
+          x: { title: { display: true, text: 'Repetición', font: FONT } },
+          y: { title: { display: true, text: `${vt} (m/s)`, font: FONT } },
+        },
+        plugins: {
+          legend: { display: false },
+          tooltip: {
+            callbacks: {
+              label: (c) => {
+                const l = losses[c.dataIndex];
+                const tag = c.dataIndex === bestIndex ? ' · repetición más rápida (referencia)' : '';
+                return `${fmt(c.parsed.y, 3)} m/s (${vt}) · pérdida ${l != null ? `${fmt(l, 1)} %` : '—'}${tag}`;
+              },
+            },
+          },
+        },
+      }}
+    />
+  );
+}
+
+/* ---------- v2.1: análisis científico · dispersión con recta de regresión ---------- */
+const PALETTE = ['#1f5eff', '#d23c3c', '#12945a', '#b26b00', '#7a3ff2', '#0f8ea8', '#c2357a', '#5b6472'];
+
+export interface ScatterGroup {
+  label: string;
+  points: { x: number; y: number; origin: string }[];
+}
+
+/** Puntos reales (uno por observación, coloreados por deportista) y recta de regresión en el rango observado de X. */
+export function AnalysisScatter({
+  groups,
+  line,
+  xLabel,
+  yLabel,
+  xIsDate,
+  yIsDate,
+  formatDate,
+}: {
+  groups: ScatterGroup[];
+  line: { x: number; y: number }[] | null;
+  xLabel: string;
+  yLabel: string;
+  xIsDate?: boolean;
+  yIsDate?: boolean;
+  formatDate: (day: number) => string;
+}) {
+  const tick = (isDate?: boolean) => (v: number | string) => (isDate ? formatDate(Number(v)) : fmt(Number(v), Math.abs(Number(v)) >= 10 ? 0 : 2));
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const datasets: any[] = groups.map((g, i) => ({
+    type: 'scatter',
+    label: g.label,
+    data: g.points,
+    backgroundColor: PALETTE[i % PALETTE.length],
+    borderColor: PALETTE[i % PALETTE.length],
+    pointRadius: 4,
+    order: 1,
+  }));
+  if (line)
+    datasets.push({
+      type: 'line',
+      label: 'Recta de regresión',
+      data: line,
+      borderColor: INK,
+      borderWidth: 1.5,
+      borderDash: [5, 4],
+      pointRadius: 0,
+      pointHitRadius: 0,
+      tension: 0,
+      order: 0,
+    });
+  return (
+    <Chart
+      type="scatter"
+      data={{ datasets }}
+      options={{
+        maintainAspectRatio: false,
+        animation: false,
+        scales: {
+          x: { type: 'linear', title: { display: true, text: xLabel, font: FONT }, ticks: { callback: tick(xIsDate) } },
+          y: { title: { display: true, text: yLabel, font: FONT }, ticks: { callback: tick(yIsDate) } },
+        },
+        plugins: {
+          legend: { position: 'bottom', labels: { boxWidth: 10, font: FONT } },
+          tooltip: {
+            filter: (item) => (item.dataset as { type?: string }).type !== 'line',
+            callbacks: {
+              label: (c) => {
+                const p = c.raw as { x: number; y: number; origin: string };
+                const fx = xIsDate ? formatDate(p.x) : fmt(p.x, 3);
+                const fy = yIsDate ? formatDate(p.y) : fmt(p.y, 3);
+                return [p.origin, `X = ${fx} · Y = ${fy}`];
+              },
             },
           },
         },

@@ -168,6 +168,8 @@ export const api = {
   createSeason: (year?: number) => mutate<SeasonDTO>('POST', '/api/seasons', year != null ? { year } : {}),
   season: (id: number) => get<SeasonDTO>(`/api/seasons/${id}`),
   seasonDeleteSummary: (id: number) => get<SeasonDeleteSummaryDTO>(`/api/seasons/${id}/delete-summary`),
+  renameSeason: (id: number, name: string) => mutate<SeasonDTO>('PATCH', `/api/seasons/${id}`, { name }),
+  renameCycle: (id: number, name: string) => mutate<CycleDTO>('PATCH', `/api/cycles/${id}`, { name }),
   deleteSeason: (id: number, year: number) => mutate<unknown>('DELETE', `/api/seasons/${id}`, { confirm_season_id: id, confirm_year: year }),
   createCycle: (seasonId: number) => mutate<CycleDTO>('POST', `/api/seasons/${seasonId}/cycles`),
   cycle: (id: number) => get<CycleDTO>(`/api/cycles/${id}`),
@@ -201,6 +203,8 @@ export const api = {
     fields: { label_or_date?: string; load_kg?: number | null; v1_ms?: number | null; v2_ms?: number | null },
   ) => queueSave(`session:${sessionId}`, 'PATCH', `/api/athletes/${athleteId}/sessions/${sessionId}`, fields),
   deleteSession: (athleteId: number, sessionId: number) => mutate<void>('DELETE', `/api/athletes/${athleteId}/sessions/${sessionId}`),
+  sessionDetail: (athleteId: number, sessionId: number) => get<SessionDetailDTO>(`/api/athletes/${athleteId}/sessions/${sessionId}/detail`),
+  analysisData: (exercise: string) => get<AnalysisDataDTO>(`/api/analysis/data?exercise=${encodeURIComponent(exercise)}`),
 
   /** Importación T-Force: sube el ZIP y devuelve la vista previa (no guarda nada). */
   importPreview: async (athleteId: number, file: File) => {
@@ -215,6 +219,35 @@ export const api = {
   importConfirm: (athleteId: number, token: string, decisions: ImportDecisions) =>
     call<ImportSummary>('POST', `/api/athletes/${athleteId}/tforce/confirm/${token}`, decisions),
 };
+
+/* ---------- Detalle de sesión (v2.1) ---------- */
+export interface RepDTO { rep_number: number; load_kg: number; velocity_ms: number | null }
+export interface SeriesDetailDTO {
+  id: number;
+  series_order: number;
+  series_datetime: string;
+  file_name: string;
+  source_folder: string | null;
+  load_kg: number;
+  rep_count: number;
+  /** 'main-first' | 'main' | 'other' | 'curve' | 'excluded' */
+  role: string;
+  session_kind: 'pre' | 'post' | 'training';
+  has_reps: boolean;
+  reps: RepDTO[];
+}
+export interface SessionDetailDTO {
+  session_id: number;
+  velocity_type: 'VMP' | 'VMAX';
+  has_detail: boolean;
+  reason: string | null;
+  order_uncertain: boolean;
+  series: SeriesDetailDTO[];
+}
+
+/* ---------- Análisis científico (v2.1): tipos compartidos con el cálculo ---------- */
+export type { AnalysisData as AnalysisDataDTO, AnalysisAthleteRow, AnalysisRepRow, AnalysisSeriesRow, AnalysisSessionRow } from '../../shared/analysis.ts';
+import type { AnalysisData as AnalysisDataDTO } from '../../shared/analysis.ts';
 
 /* ---------- Tipos de la importación T-Force (espejo de server/importer.ts) ---------- */
 export type SessionKind = 'pre' | 'post' | 'training';

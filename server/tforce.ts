@@ -22,9 +22,13 @@ const MAX_TOTAL_BYTES = 200 * 1024 * 1024;
 export class ZipRejectedError extends Error {}
 
 export interface ParsedRep {
+  /** Nº de repetición en el orden real de ejecución (fila 1 del Excel: 1, 2, 3…). */
+  number: number;
   load: number;
   vmp: number | null;
   vmax: number | null;
+  /** «Potencia Media Fase Propulsiva (W)», si existe en el archivo (variable secundaria). */
+  power: number | null;
 }
 
 export interface ParsedSeries {
@@ -78,6 +82,7 @@ const LABELS = {
   load: normKey('CARGA (kg)'),
   vmp: normKey('Vel. Media Fase Propulsiva (m/s)'),
   vmax: normKey('Vel. Máxima (m/s)'),
+  power: normKey('Potencia Media Fase Propulsiva (W)'),
 };
 
 const FILE_RE = /^(.+?)_EJ_(.+)_(\d+(?:[.,]\d+)?)kg_(\d{2})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})\.xlsx?$/i;
@@ -119,13 +124,20 @@ function readSubidas(bytes: Uint8Array): { reps: ParsedRep[]; loadFromSheet: num
   const loadRow = find(LABELS.load);
   const vmpRow = find(LABELS.vmp);
   const vmaxRow = find(LABELS.vmax);
+  const powerRow = find(LABELS.power);
   if (!loadRow) throw new Error('falta la fila «CARGA (kg)» en SUBIDAS');
   if (!vmpRow && !vmaxRow) throw new Error('faltan las filas de velocidad en SUBIDAS');
   const reps: ParsedRep[] = [];
   for (let i = 1; i <= n; i++) {
     const load = positive(loadRow[i]);
     if (load == null) throw new Error(`carga no válida en la repetición ${i}`);
-    reps.push({ load, vmp: vmpRow ? positive(vmpRow[i]) : null, vmax: vmaxRow ? positive(vmaxRow[i]) : null });
+    reps.push({
+      number: i,
+      load,
+      vmp: vmpRow ? positive(vmpRow[i]) : null,
+      vmax: vmaxRow ? positive(vmaxRow[i]) : null,
+      power: powerRow ? positive(powerRow[i]) : null,
+    });
   }
   const loads = [...new Set(reps.map((r) => r.load))];
   return { reps, loadFromSheet: loads.length === 1 ? loads[0] : null };

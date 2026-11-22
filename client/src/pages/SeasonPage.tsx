@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api, type SeasonDTO } from '../api.ts';
 import { Loading, NotFound, Shell } from '../App.tsx';
+import { InlineRename } from '../components/InlineRename.tsx';
 
 /** Ciclos de una temporada (numeración propia de cada temporada). */
 export function SeasonPage() {
@@ -66,7 +67,15 @@ export function SeasonPage() {
 
   return (
     <Shell crumbs={[{ label: season.name }]}>
-      <h2>{season.name}</h2>
+      <InlineRename
+        value={season.name}
+        label="Nombre de la temporada"
+        style={{ marginBottom: 4 }}
+        onSave={async (name) => {
+          const s = await api.renameSeason(season.id, name);
+          setSeason((cur) => (cur ? { ...cur, name: s.name } : cur));
+        }}
+      />
       <p className="sub">Selecciona un ciclo para acceder a sus ejercicios y deportistas.</p>
       <div className="grid">
         {(season.cycles ?? []).map((c) => {

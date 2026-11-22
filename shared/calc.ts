@@ -292,6 +292,58 @@ export function effortIndex(first: number | null | undefined, slowest: number | 
 }
 
 /* ======================================================================
+ * Pérdida de velocidad DENTRO DE UNA SERIE, repetición a repetición (v2.1)
+ * Misma definición que V1/V2 del seguimiento: la referencia es la repetición MÁS RÁPIDA de esa misma serie.
+ *  - %VL de la repetición i = (Vmáx serie − V_i) / Vmáx serie · 100  → la más rápida = 0 %.
+ *  - Pérdida de la serie    = %VL de la ÚLTIMA repetición (= (V1 − V2)/V1 del seguimiento).
+ *  - Pérdida máxima         = %VL de la repetición más lenta.
+ *  - Pérdida por repetición = pérdida de la serie / (nº de repeticiones − 1)  (solo con ≥ 2 repeticiones).
+ * Nunca se usa una repetición de otra serie. Velocidades no válidas (vacías, ≤ 0) → sin porcentaje.
+ * Si alguna repetición no es válida, la referencia se calcula solo con las válidas y se indica.
+ * ====================================================================== */
+export interface SeriesVelocityLoss {
+  /** Velocidad de la repetición más rápida (referencia); null si ninguna es válida. */
+  best: number | null;
+  /** Índice (0-based) de la repetición más rápida (la primera si hay empate). */
+  bestIndex: number | null;
+  /** %VL de cada repetición, en el mismo orden; null si su velocidad o la referencia no son válidas. */
+  losses: (number | null)[];
+  /** %VL de la última repetición. */
+  seriesLoss: number | null;
+  /** %VL de la repetición más lenta. */
+  maxLoss: number | null;
+  /** Pérdida de la serie / (n − 1). */
+  lossPerRep: number | null;
+  /** Nº de repeticiones con velocidad no válida. */
+  invalidCount: number;
+}
+
+export function seriesVelocityLoss(velocities: (number | null | undefined)[]): SeriesVelocityLoss {
+  let best: number | null = null;
+  let bestIndex: number | null = null;
+  velocities.forEach((v, i) => {
+    if (isPositiveFinite(v) && (best == null || v > best)) {
+      best = v;
+      bestIndex = i;
+    }
+  });
+  const ref = best as number | null;
+  const losses = velocities.map((v) => (ref != null && isPositiveFinite(v) ? ((ref - v) / ref) * 100 : null));
+  const valid = losses.filter((x): x is number => x != null);
+  const n = velocities.length;
+  const seriesLoss = n > 0 ? losses[n - 1] : null;
+  return {
+    best: ref,
+    bestIndex,
+    losses,
+    seriesLoss,
+    maxLoss: valid.length ? Math.max(...valid) : null,
+    lossPerRep: seriesLoss != null && n >= 2 ? seriesLoss / (n - 1) : null,
+    invalidCount: velocities.filter((v) => !isPositiveFinite(v)).length,
+  };
+}
+
+/* ======================================================================
  * Estado del deportista: ¿cómo llega hoy respecto a su nivel inicial (Pre-test del ciclo)?
  *   Diferencia (%) = (Velocidad actual − Velocidad de referencia) / Velocidad de referencia × 100
  * Referencia (sin extrapolar):

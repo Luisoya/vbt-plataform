@@ -8,6 +8,7 @@ import { TestTab } from '../components/TestTab.tsx';
 import { TrackingTab } from '../components/TrackingTab.tsx';
 import { StatusTab } from '../components/StatusTab.tsx';
 import { ImportDialog } from '../components/ImportDialog.tsx';
+import { clearSessionDetailCache } from '../components/SessionDetail.tsx';
 
 /* ---------- Estado editable de un deportista (texto tal como se escribe) ---------- */
 export interface PointRow { id: number; load: string; vel: string }
@@ -200,6 +201,7 @@ export function ExercisePage() {
           base={`${base}/${current.id}`}
           onDelete={() => deleteAthlete(current.id, current.name)}
           onImported={() => {
+            clearSessionDetailCache();
             void loadList();
             setReloadKey((k) => k + 1);
           }}

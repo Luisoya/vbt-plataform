@@ -450,11 +450,24 @@ export function confirmImport(db: DB, athleteId: number, token: string, decision
       function insertSeries() {
         const ins = db.prepare(
           `INSERT INTO tforce_series (athlete_id, person_id, exercise, file_name, file_sha256, session_key, session_kind, series_datetime,
-             load_kg, rep_count, velocity_type, best_velocity_ms, first_velocity_ms, last_velocity_ms, role, imported_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             load_kg, rep_count, velocity_type, best_velocity_ms, first_velocity_ms, last_velocity_ms, role, imported_at,
+             series_order, source_folder)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
-        for (const s of sums)
-          ins.run(dest, a.person_id, ex, s.fileName, s.sha256, sv.key, kind, s.datetime, s.load, s.repCount, vt, s.best, s.first, s.last, role.get(s.datetime) ?? 'other', now);
+        // v2.1: cada repetición se conserva con su orden real y sus mediciones originales (VMP y VMAX en bruto).
+        const insRep = db.prepare(
+          'INSERT INTO tforce_reps (series_id, rep_number, load_kg, vmp_ms, vmax_ms, mean_propulsive_power_w) VALUES (?, ?, ?, ?, ?, ?)',
+        );
+        // `sums` está en orden cronológico (las series vienen ordenadas por hora del archivo): ese es el orden de la serie.
+        sums.forEach((s, i) => {
+          const parsed = valid[i];
+          const info = ins.run(
+            dest, a.person_id, ex, s.fileName, s.sha256, sv.key, kind, s.datetime, s.load, s.repCount, vt, s.best, s.first, s.last,
+            role.get(s.datetime) ?? 'other', now, i + 1, g.folder || null,
+          );
+          const seriesId = Number(info.lastInsertRowid);
+          for (const r of parsed.reps) insRep.run(seriesId, r.number, r.load, r.vmp, r.vmax, r.power);
+        });
       }
       function seriesId(datetime: string) {
         const r = db.prepare('SELECT id FROM tforce_series WHERE athlete_id = ? AND series_datetime = ? AND session_key = ?').get(dest, datetime, sv.key) as

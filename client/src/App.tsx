@@ -5,6 +5,7 @@ import { HomePage } from './pages/HomePage.tsx';
 import { CyclePage } from './pages/CyclePage.tsx';
 import { SeasonPage } from './pages/SeasonPage.tsx';
 import { ExercisePage } from './pages/ExercisePage.tsx';
+import { AnalysisPage } from './pages/AnalysisPage.tsx';
 
 export interface Crumb {
   label: string;
@@ -31,6 +32,7 @@ export function Shell({ crumbs, children }: { crumbs: Crumb[]; children: ReactNo
           <img src="/logo.svg" alt="" width={48} height={48} />
         </Link>
         <h1>Visor de rendimiento</h1>
+        <Link className="navlink" to="/analisis">Análisis científico</Link>
         <nav className="crumbs" aria-label="Migas de pan">
           {all.map((c, i) => (
             <Fragment key={i}>
@@ -76,6 +78,7 @@ export function App() {
     <Routes>
       <Route path="/" element={<HomePage />} />
       <Route path="/temporada/:seasonId" element={<SeasonPage />} />
+      <Route path="/analisis" element={<AnalysisPage />} />
       <Route path="/ciclo/:cycleId" element={<CyclePage />} />
       <Route path="/ciclo/:cycleId/:exercise" element={<ExercisePage />} />
       <Route path="/ciclo/:cycleId/:exercise/:athleteId" element={<ExercisePage />} />

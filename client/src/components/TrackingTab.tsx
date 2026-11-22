@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api.ts';
 import { fmt, fmtSigned, isInvalidNum, parseNum } from '../format.ts';
 import type { ExerciseConfig } from '../../../shared/exercises.ts';
@@ -6,6 +6,7 @@ import type { SessionRow, TestState } from '../pages/ExercisePage.tsx';
 import { computeTest } from '../model.ts';
 import { effortIndex, velocityLossPercent } from '../../../shared/calc.ts';
 import { TrackingChart, V1V2Chart, type TrackingPoint } from './charts.tsx';
+import { SessionDetail } from './SessionDetail.tsx';
 
 /** Por encima de este Índice de Esfuerzo la fila se marca en rojo. */
 const EFFORT_INDEX_ALERT = 20;
@@ -20,6 +21,25 @@ export function TrackingTab(props: {
   const { ex, athleteId, pre, sessions, update } = props;
   const vt = ex.velocityVariable;
   const [focusId, setFocusId] = useState<number | null>(null);
+  // Paneles desplegables independientes (v2.1): abrir una sesión no altera las demás.
+  const [open, setOpen] = useState<Set<number>>(() => new Set());
+  // El panel desplegado ocupa el ancho visible de la tabla (que puede desplazarse en horizontal).
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const [wrapWidth, setWrapWidth] = useState<number | null>(null);
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => setWrapWidth(el.clientWidth));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  const toggle = (id: number) =>
+    setOpen((cur) => {
+      const next = new Set(cur);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
 
   // Referencia: SIEMPRE la curva del pre-test de este deportista.
   // (sentadilla y press de banca: recta; remo tumbado: polinomio de 2.º grado).
@@ -134,10 +154,11 @@ export function TrackingTab(props: {
 
       <div className="card">
         <h4>Sesiones de entrenamiento</h4>
-        <div className="tablewrap">
+        <div className="tablewrap" ref={wrapRef}>
           <table>
             <thead>
               <tr>
+                <th aria-label="Detalle de la sesión" />
                 <th>Fecha / sesión</th>
                 <th>Carga absoluta (kg)</th>
                 <th>V1 · {vt} rep. más rápida (m/s)</th>
@@ -152,18 +173,30 @@ export function TrackingTab(props: {
             <tbody>
               {sessions.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="empty" style={{ padding: 18 }}>Aún no hay sesiones registradas.</td>
+                  <td colSpan={10} className="empty" style={{ padding: 18 }}>Aún no hay sesiones registradas.</td>
                 </tr>
               ) : (
                 sessions.map((s, i) => {
                   const r = rows[i];
                   const alert = r.ei != null && r.ei > EFFORT_INDEX_ALERT;
+                  const isOpen = open.has(s.id);
                   return (
+                    <Fragment key={s.id}>
                     <tr
-                      key={s.id}
                       className={alert ? 'row-alert' : undefined}
                       title={alert ? `Índice de esfuerzo superior a ${EFFORT_INDEX_ALERT}` : undefined}
                     >
+                      <td>
+                        <button
+                          className="x expand"
+                          aria-expanded={isOpen}
+                          aria-label={`${isOpen ? 'Cerrar' : 'Ver'} el detalle de series y repeticiones de la fila ${i + 1}`}
+                          title={isOpen ? 'Cerrar detalle' : 'Ver series y repeticiones'}
+                          onClick={() => toggle(s.id)}
+                        >
+                          {isOpen ? '▾' : '▸'}
+                        </button>
+                      </td>
                       <td>
                         <input
                           type="text"
@@ -225,6 +258,16 @@ export function TrackingTab(props: {
                         </button>
                       </td>
                     </tr>
+                    {isOpen && (
+                      <tr className="detail-row">
+                        <td colSpan={10}>
+                          <div className="detail-sticky" style={wrapWidth ? { width: wrapWidth - 28 } : undefined}>
+                            <SessionDetail athleteId={athleteId} sessionId={s.id} />
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                    </Fragment>
                   );
                 })
               )}
@@ -235,7 +278,7 @@ export function TrackingTab(props: {
           <button className="btn ghost" onClick={addRow}>+ Añadir sesión</button>
         </div>
         <div className="note">
-          V1 = {vt} de la repetición más rápida y V2 = {vt} de la última repetición (orden real) de la primera de las tres series
+          Pulsa ▸ en una sesión para ver sus series y repeticiones (pérdida de velocidad de cada repetición respecto a la más rápida de su serie). V1 = {vt} de la repetición más rápida y V2 = {vt} de la última repetición (orden real) de la primera de las tres series
           principales. Pérdida de velocidad (%) = (V1 − V2) / V1 · 100. Índice de esfuerzo = V1 (m/s) ×
           pérdida de velocidad (%); las filas con un índice superior a {EFFORT_INDEX_ALERT} se marcan en rojo. Rodríguez-Rosell D et al.
           (2018). Effort Index as a Novel Variable for Monitoring the Level of Effort During Resistance Exercises. J Strength Cond Res
