@@ -54,8 +54,8 @@ Pre-test · Seguimiento del entrenamiento · Estado del deportista · Post-test.
 - **Seguimiento**: el botón ▸ de cada sesión despliega sus series principales (una debajo de otra; la 1.ª resume la fila) y, aparte, las
   demás series, con la tabla de repeticiones, la pérdida de velocidad respecto a la repetición más rápida de la serie y su gráfico.
 - **Renombrar** temporadas y ciclos (botón junto al título): solo cambia el nombre.
-- **Curva carga-velocidad** (sentadilla y banca): comparación lineal / polinómico de 2.º grado con criterio estadístico
-  (`shared/modelSelection.ts`). Es informativa: 1RM, tablas, seguimiento y estado usan siempre el modelo lineal.
+- **Curva carga-velocidad** (sentadilla y banca): modelo único polinómico de 2.º grado V = a + b·Carga + c·Carga²
+  (`shared/curve.ts`, mínimo 3 cargas distintas). Lo usan la gráfica, el 1RM estimado, el seguimiento, el estado y la exportación.
 - **Análisis científico** (enlace en la cabecera, `/analisis`): variable X frente a Y por nivel (repetición, serie o sesión), filtros,
   dispersión con recta de regresión, N, media, DE, CV y observaciones descartadas.
 - **EXPORTAR CICLO** (pantalla del ciclo): ZIP con `manifest.json` y CSV recuperables.
@@ -69,9 +69,10 @@ npm test
 npm run typecheck
 ```
 
-- `tests/calc.test.ts`: regresión, R², 1RM, tabla 40–80 %, ecuación fija del remo (valores de control e inversa),
-  pérdida de velocidad e índice de esfuerzo, y **no regresión** de sentadilla y press de banca frente a
-  `tests/fixtures/linear-baseline.json` (resultados capturados antes de la actualización).
+- `tests/calc.test.ts`: curva polinómica (ajuste, R², 1RM, seguimiento, estado y casos límite), comparación pre/post,
+  pérdida de velocidad e índice de esfuerzo.
+- `tests/intensityTable.test.ts`: tabla %1RM – velocidad (caso de referencia de Excel, ±1E-6 m/s), validaciones,
+  sentadilla/banca con su 1RM estimado y remo tumbado con VMAX (incluida la importación T-Force).
 - `tests/api.test.ts`: API, separación de datos entre deportistas, ejercicios y ciclos, borrado en cascada y persistencia.
 - `tests/v21.test.ts`: renombrar, eliminación sin huérfanos, distribución F, comparación de modelos, pérdida de velocidad por serie,
   repeticiones importadas, detalle de sesión (VMP/VMAX), estadística, módulo científico, exportación y migración v5 → v6.
@@ -81,10 +82,11 @@ npm run typecheck
 ## Estructura
 
 ```
-shared/calc.ts       Todos los cálculos, documentados en un único lugar (recta de sentadilla/banca, ecuación fija del remo,
-                     tabla 40–80 %, seguimiento, índice de esfuerzo, estado del deportista)
+shared/curve.ts      Curva carga-velocidad polinómica de 2.º grado de sentadilla/banca (1RM, seguimiento, estado)
+shared/calc.ts       Pares válidos, comparación pre/post, pérdida de velocidad, índice de esfuerzo y estado del deportista
+shared/intensityTable.ts  Tabla %1RM – velocidad (30–90 %): regresión de 2.º grado V ~ %1RM con el 1RM de la plataforma;
+                     en el remo tumbado es también la referencia del seguimiento y del estado
 shared/exercises.ts  Configuración por ejercicio (variable VMP/VMAX, modelo, V1RM por defecto y fuente)
-shared/modelSelection.ts  Comparación lineal / polinómico, prueba F parcial y umbrales del criterio (v2.1)
 shared/stats.ts      Estadística descriptiva y regresión lineal simple (v2.1)
 shared/analysis.ts   Observaciones, variables y filtros del módulo Análisis científico (v2.1)
 server/db.ts         Esquema, migraciones versionadas y copias de seguridad

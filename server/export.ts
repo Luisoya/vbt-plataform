@@ -7,16 +7,9 @@ import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 import type { DB } from './db.ts';
 import { SCHEMA_VERSION } from './db.ts';
 import { EXERCISES, type ExerciseKey, type TestKey } from '../shared/exercises.ts';
-import {
-  effortIndex,
-  rowPercentTable,
-  rowStatusReference,
-  statusDifferencePercent,
-  velocityLossPercent,
-  ROW_EQUATION,
-  PERCENTS,
-} from '../shared/calc.ts';
+import { effortIndex, statusDifferencePercent, velocityLossPercent } from '../shared/calc.ts';
 import { loadVelocityCurve, type LoadVelocityCurve } from '../shared/curve.ts';
+import { INTENSITY_PERCENTS, intensityFit, intensityTable, rowRegressionReference, type IntensityFitResult } from '../shared/intensityTable.ts';
 
 export const EXPORT_FORMAT = 'vbt-cycle-export';
 export const EXPORT_FORMAT_VERSION = 1;
@@ -60,7 +53,7 @@ export function parseCsv(text: string): Record<string, string>[] {
 const COLS = {
   athletes: ['athlete_id', 'person_id', 'person_name', 'exercise', 'name', 'velocity_type'],
   test: ['athlete_id', 'test', 'v1rm_ms', 'one_rm_kg', 'source', 'source_detail', 'model', 'a', 'b', 'r2', 'one_rm_estimated_kg', 'equation', 'c',
-    'r2_adj', 'compared_poly_a', 'compared_poly_b', 'compared_poly_c', 'compared_poly_r2', 'compared_poly_r2_adj', 'compared_f_p_value', 'best_model_by_criterion'],
+    'r2_adj'],
   intensities: ['athlete_id', 'test', 'percent', 'velocity_ms', 'load_kg'],
   points: ['point_id', 'athlete_id', 'test', 'position', 'load_kg', 'velocity_ms', 'velocity_type', 'source', 'source_series_id'],
   tracking: [
@@ -103,7 +96,7 @@ export function exportCycle(db: DB, cycleId: number): { fileName: string; data: 
     const vt = EXERCISES[a.exercise].velocityVariable;
     athletesCsv.push({ athlete_id: a.id, person_id: a.person_id, person_name: a.person_name, exercise: a.exercise, name: a.name, velocity_type: vt });
     const pts = db.prepare('SELECT * FROM test_points WHERE athlete_id = ? ORDER BY test, position, id').all(a.id) as Array<Record<string, number | string | null>>;
-    let preFitCtx: { curve: LoadVelocityCurve | null; oneRm: number | null } | null = null;
+    let preFitCtx: { curve: LoadVelocityCurve | null; rowFit: IntensityFitResult | null } | null = null;
     for (const t of ['pre', 'post'] as TestKey[]) {
       const p = db.prepare('SELECT * FROM test_params WHERE athlete_id = ? AND test = ?').get(a.id, t) as
         | { v1rm_ms: number | null; one_rm_kg: number | null; source: string; source_detail: string | null }
@@ -123,50 +116,45 @@ export function exportCycle(db: DB, cycleId: number): { fileName: string; data: 
         });
       const base: Row = { athlete_id: a.id, test: t, v1rm_ms: p?.v1rm_ms ?? null, one_rm_kg: p?.one_rm_kg ?? null, source: p?.source ?? 'manual', source_detail: p?.source_detail ?? null };
       let curve: LoadVelocityCurve | null = null;
-      if (EXERCISES[a.exercise].model === 'linear') {
-        // Curva con el modelo seleccionado (mayor R² ajustado): el mismo cálculo que la interfaz (shared/curve.ts).
-        curve = loadVelocityCurve(tp.map((x) => ({ load: x.load_kg as number | null, velocity: x.velocity_ms as number | null })), p?.v1rm_ms ?? null);
+      let rowFit: IntensityFitResult | null = null;
+      const testPoints = tp.map((x) => ({ load: x.load_kg as number | null, velocity: x.velocity_ms as number | null }));
+      if (EXERCISES[a.exercise].model === 'poly2') {
+        // Curva polinómica de 2.º grado: el mismo cálculo que la interfaz (shared/curve.ts).
+        curve = loadVelocityCurve(testPoints, p?.v1rm_ms ?? null);
         const sf = curve.fit;
         const rm = curve.oneRM;
         Object.assign(base, {
-          model: curve.model,
+          model: 'poly2',
           a: sf ? sf.coef[0] : null,
           b: sf ? sf.coef[1] : null,
-          c: sf && curve.model === 'poly2' ? sf.coef[2] : null,
+          c: sf ? sf.coef[2] : null,
           r2: sf ? sf.r2 : null,
+          r2_adj: sf ? sf.r2adj : null,
           one_rm_estimated_kg: rm,
-          equation: !sf
-            ? null
-            : curve.model === 'poly2'
-              ? `${vt} = ${sf.coef[0]} + (${sf.coef[1]}) * carga_kg + (${sf.coef[2]}) * carga_kg^2`
-              : `${vt} = ${sf.coef[0]} + (${sf.coef[1]}) * carga_kg`,
+          equation: sf ? `${vt} = ${sf.coef[0]} + (${sf.coef[1]}) * carga_kg + (${sf.coef[2]}) * carga_kg^2` : null,
         });
-        // Datos de la comparación de modelos.
-        const cmp = curve.comparison;
-        Object.assign(base, {
-          r2_adj: cmp.linear?.r2adj ?? null,
-          compared_poly_a: cmp.poly?.coef[0] ?? null,
-          compared_poly_b: cmp.poly?.coef[1] ?? null,
-          compared_poly_c: cmp.poly?.coef[2] ?? null,
-          compared_poly_r2: cmp.poly?.r2 ?? null,
-          compared_poly_r2_adj: cmp.poly?.r2adj ?? null,
-          compared_f_p_value: cmp.fTest?.p ?? null,
-          best_model_by_criterion: cmp.linear ? cmp.selected : null,
-        });
-        for (const r of curve.table) intensities.push({ athlete_id: a.id, test: t, percent: r.percent, velocity_ms: r.velocity, load_kg: r.load });
+        // Tabla %1RM – velocidad: método único (shared/intensityTable.ts) con el 1RM estimado; no usa la curva.
+        for (const r of intensityTable(testPoints, rm).rows)
+          intensities.push({ athlete_id: a.id, test: t, percent: r.percent, velocity_ms: r.velocity, load_kg: r.load });
       } else {
+        // Remo tumbado: regresión individual VMAX ~ %1RM (2.º grado) con el 1RM medido; a = término independiente,
+        // b = coeficiente de %1RM, c = coeficiente de %1RM² (mismo orden de columnas que la curva polinómica).
+        rowFit = intensityFit(testPoints, p?.one_rm_kg ?? null);
+        const f = rowFit.ok ? rowFit.fit : null;
         Object.assign(base, {
-          model: 'row-fixed',
-          a: null,
-          b: null,
-          r2: null,
+          model: 'row-pct1rm-poly2',
+          a: f ? f.c : null,
+          b: f ? f.b : null,
+          c: f ? f.a : null,
+          r2: f ? f.r2 : null,
           one_rm_estimated_kg: null,
-          equation: `${vt} = ${ROW_EQUATION.c2} * pct1RM^2 + (${ROW_EQUATION.c1}) * pct1RM + ${ROW_EQUATION.c0}`,
+          equation: f ? `${vt} = ${f.c} + (${f.b}) * pct1RM + (${f.a}) * pct1RM^2` : null,
         });
-        for (const r of rowPercentTable(p?.one_rm_kg ?? null)) intensities.push({ athlete_id: a.id, test: t, percent: r.percent, velocity_ms: r.velocity, load_kg: r.load });
+        for (const r of intensityTable(testPoints, p?.one_rm_kg ?? null).rows)
+          intensities.push({ athlete_id: a.id, test: t, percent: r.percent, velocity_ms: r.velocity, load_kg: r.load });
       }
       tests[t].push(base);
-      if (t === 'pre') preFitCtx = { curve, oneRm: p?.one_rm_kg ?? null };
+      if (t === 'pre') preFitCtx = { curve, rowFit };
     }
     const ss = db.prepare('SELECT * FROM sessions WHERE athlete_id = ? ORDER BY position, id').all(a.id) as Array<Record<string, number | string | null>>;
     for (const s of ss)
@@ -188,9 +176,9 @@ export function exportCycle(db: DB, cycleId: number): { fileName: string; data: 
     const st = db.prepare('SELECT * FROM status_entries WHERE athlete_id = ? ORDER BY session_datetime, load_kg').all(a.id) as Array<Record<string, number | string | null>>;
     for (const e of st) {
       const ref =
-        EXERCISES[a.exercise].model === 'linear'
+        EXERCISES[a.exercise].model === 'poly2'
           ? preFitCtx!.curve!.statusReference(e.load_kg as number)
-          : rowStatusReference(e.load_kg as number, preFitCtx!.oneRm);
+          : rowRegressionReference(preFitCtx!.rowFit!, e.load_kg as number, 'observed');
       status.push({
         entry_id: e.id as number,
         athlete_id: a.id,
@@ -232,21 +220,18 @@ export function exportCycle(db: DB, cycleId: number): { fileName: string; data: 
     season: { id: cycle.season_id, year: cycle.year, name: cycle.season_name },
     cycle: { id: cycle.id, number: cycle.number, name: cycle.name, created_at: cycle.created_at },
     csv: { encoding: 'utf-8', separator: ',', decimal: '.', newline: 'CRLF' },
-    intensity_percents: [...PERCENTS],
+    intensity_percents: [...INTENSITY_PERCENTS],
     formulas: {
-      squat: { velocity: 'VMP', model: 'selected', description: 'Curva individual con el modelo seleccionado (mayor R² ajustado; empate → lineal): lineal V = a + b·carga o polinómico V = a + b·carga + c·carga² (columna model). 1RM = carga en la que la curva alcanza la V1RM (rama decreciente); carga del X % = X/100 · 1RM; velocidad del X % sobre la curva.', default_v1rm_ms: EXERCISES.squat.defaultV1rm },
-      bench: { velocity: 'VMP', model: 'selected', description: 'Curva individual con el modelo seleccionado (mayor R² ajustado; empate → lineal): lineal V = a + b·carga o polinómico V = a + b·carga + c·carga² (columna model). 1RM = carga en la que la curva alcanza la V1RM (rama decreciente); carga del X % = X/100 · 1RM; velocidad del X % sobre la curva.', default_v1rm_ms: EXERCISES.bench.defaultV1rm },
+      squat: { velocity: 'VMP', model: 'poly2', description: 'Curva individual polinómica de 2.º grado V = a + b·carga + c·carga² (mínimos cuadrados; mínimo 3 cargas distintas). 1RM = carga en la que la curva alcanza la V1RM (rama decreciente). Tabla de intensidades: regresión polinómica de 2.º grado V = a·%1RM² + b·%1RM + c (mínimos cuadrados, %1RM = carga/1RM estimado·100) con los pares del test; carga del X % = X/100 · 1RM.', default_v1rm_ms: EXERCISES.squat.defaultV1rm },
+      bench: { velocity: 'VMP', model: 'poly2', description: 'Curva individual polinómica de 2.º grado V = a + b·carga + c·carga² (mínimos cuadrados; mínimo 3 cargas distintas). 1RM = carga en la que la curva alcanza la V1RM (rama decreciente). Tabla de intensidades: regresión polinómica de 2.º grado V = a·%1RM² + b·%1RM + c (mínimos cuadrados, %1RM = carga/1RM estimado·100) con los pares del test; carga del X % = X/100 · 1RM.', default_v1rm_ms: EXERCISES.bench.defaultV1rm },
       row: {
         velocity: 'VMAX',
-        model: 'row-fixed',
-        description: 'PV = c2·L² + c1·L + c0 con L = % 1RM (0 < L ≤ 100); kg = L/100 · 1RM medido. Sin regresión individual.',
-        coefficients: ROW_EQUATION,
-        source: 'Rodríguez-Rosell, Romero, Osuna y Jiménez (2026), pendiente de publicación',
+        model: 'row-pct1rm-poly2',
+        description: 'Regresión individual polinómica de 2.º grado VMAX = a·%1RM² + b·%1RM + c (mínimos cuadrados) con %1RM = 100 · carga / 1RM medido y los pares del test (columnas: a = término independiente, b = %1RM, c = %1RM²). La usan la tabla de intensidades, el seguimiento (0–100 % 1RM) y el estado del deportista (solo dentro del rango de %1RM del Pre-test); kg = %/100 · 1RM medido.',
       },
       tracking: 'V1 = repetición más rápida de la 1.ª serie principal; V2 = última repetición de esa serie; %pérdida = (V1 − V2)/V1·100; índice de esfuerzo = V1 · %pérdida.',
       status: 'Diferencia (%) = (velocidad actual − referencia del Pre-test)/referencia · 100, sin extrapolar.',
       repetitions: 'repetitions.csv: una fila por repetición importada de T-Force (hoja SUBIDAS) con VMP y VMAX en bruto; la variable que usa cada ejercicio es la indicada en athletes.csv (velocity_type). Pérdida de velocidad de la repetición = (Vmáx de la serie − V)/Vmáx de la serie · 100.',
-      model_comparison: 'Sentadilla y banca: lineal frente a polinómico de 2.º grado con los mismos pares; se selecciona el de mayor R² ajustado (empate → lineal) y es el que usan 1RM, tablas, seguimiento y estado.',
     },
     files: Object.keys(files),
     counts: { athletes: athletesCsv.length, points: points.length, tracking: tracking.length, status: status.length, series: series.length, repetitions: reps.length },

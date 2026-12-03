@@ -11,7 +11,7 @@
  * La velocidad es SIEMPRE la del ejercicio (VMP en sentadilla y banca, VMAX en remo).
  *
  * Definiciones:
- *  - %1RM = 100 · carga / 1RM del Pre-test del mismo ciclo y ejercicio (estimado con la curva del modelo seleccionado en sentadilla y banca,
+ *  - %1RM = 100 · carga / 1RM del Pre-test del mismo ciclo y ejercicio (estimado con la curva polinómica en sentadilla y banca,
  *    medido en el remo). Ausente si ese 1RM no existe.
  *  - Pérdida de velocidad de la repetición (%) = (Vmáx de su serie − V) / Vmáx de su serie · 100.
  *  - Velocidad de la serie = la de su repetición más rápida.

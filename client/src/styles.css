@@ -148,13 +148,8 @@ tr.row-muted td { color: var(--muted); }
 .rename input[type='text'] { width: min(420px, 100%); font-size: 18px; font-weight: 600; }
 button.btn.small { padding: 4px 10px; font-size: 12px; font-weight: 500; }
 
-/* ---------- v2.1: comparación de modelos ---------- */
-.model-cmp { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 12px; }
-.model-head { display: flex; gap: 18px; flex-wrap: wrap; font-size: 13px; margin-bottom: 8px; }
-.model-cmp table td, .model-cmp table th { font-size: 12px; padding: 5px 6px; }
+/* ---------- v2.1: fila destacada (detalle de sesiones) ---------- */
 tr.row-selected td { background: var(--accent-soft); }
-.model-reasons { margin: 8px 0 0; padding-left: 18px; }
-.model-reasons li { margin: 2px 0; }
 
 /* ---------- v2.1: detalle de sesiones T-Force ---------- */
 button.x.expand { font-size: 13px; color: var(--accent); }

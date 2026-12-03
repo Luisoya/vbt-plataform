@@ -6,8 +6,6 @@ import type { ExerciseConfig, TestKey } from '../../../shared/exercises.ts';
 import type { TestState } from '../pages/ExercisePage.tsx';
 import { computeTest, toPoints } from '../model.ts';
 import { LoadVelocityChart } from './charts.tsx';
-import { ModelComparisonPanel } from './ModelComparison.tsx';
-import { modelAt } from '../../../shared/modelSelection.ts';
 
 export function TestTab(props: {
   ex: ExerciseConfig;
@@ -23,27 +21,12 @@ export function TestTab(props: {
   const label = test === 'pre' ? 'Pre-test' : 'Post-test';
   const [focusId, setFocusId] = useState<number | null>(null);
 
-  // Remo tumbado: ecuación fija con 1RM medido (sin regresión individual).
+  // Remo tumbado: regresión individual VMAX ~ %1RM con el 1RM medido (sin V1RM).
   const rowFixed = ex.model === 'row-fixed';
 
   // Cálculo exclusivamente con los datos de ESTE test.
   const calc = useMemo(() => computeTest(ex, state), [ex, state]);
-  const { table, warnings } = calc;
-
-  // Modelo ALTERNATIVO (el no seleccionado) de la comparación (sentadilla y banca): solo para comparar, en el rango medido.
-  const [showAlt, setShowAlt] = useState(false);
-  const cmp = calc.comparison;
-  const showAltEffective = showAlt;
-  const altLine = useMemo(() => {
-    const alt = cmp?.selected === 'poly2' ? cmp.linear : cmp?.poly;
-    if (!cmp || !alt || cmp.polyNotEvaluated != null || !showAltEffective) return null;
-    const N = 40;
-    const data = Array.from({ length: N + 1 }, (_, i) => {
-      const x = alt.minLoad + ((alt.maxLoad - alt.minLoad) * i) / N;
-      return { x, y: modelAt(alt, x) };
-    });
-    return { label: alt.model === 'poly2' ? 'Modelo alternativo: polinómico (2.º grado)' : 'Modelo alternativo: lineal', data };
-  }, [cmp, showAltEffective]);
+  const { table, tableMessage, tableDiscards, warnings } = calc;
 
   // Curva del pre-test (calculada solo con sus propios datos y parámetros), para comparar visualmente.
   const refCalc = useMemo(() => (compareWith ? computeTest(ex, compareWith) : null), [ex, compareWith]);
@@ -101,8 +84,8 @@ export function TestTab(props: {
                 <tr>
                   <td colSpan={4} className="empty" style={{ padding: 18 }}>
                     {rowFixed
-                      ? 'Sin datos. En el remo los pares se muestran sobre la ecuación fija; no se calcula ninguna regresión con ellos.'
-                      : 'Sin datos. Añade al menos 2 pares (recomendado ≥ 4).'}
+                      ? 'Sin datos. Añade al menos 3 pares carga-VMAX e introduce el 1RM medido.'
+                      : 'Sin datos. Añade al menos 3 pares con cargas distintas (recomendado ≥ 4).'}
                   </td>
                 </tr>
               ) : (
@@ -186,16 +169,13 @@ export function TestTab(props: {
             </>
           )}
           <div className="chartbox">
-            <LoadVelocityChart curve={calc.chart} vt={vt} label={label} reference={reference} extraLine={altLine} />
+            <LoadVelocityChart curve={calc.chart} vt={vt} label={label} reference={reference} />
           </div>
           {reference && <div className="note">En gris, la curva del pre-test, para comparar con la del post-test.</div>}
-          {calc.comparison && (
-            <ModelComparisonPanel cmp={calc.comparison} vt={vt} showAlt={showAltEffective} onToggleAlt={setShowAlt} />
-          )}
         </div>
 
         <div className="card">
-          <h4>Tabla de intensidades 40–80 % 1RM</h4>
+          <h4>Tabla de intensidades 30–90 % 1RM</h4>
           {table.length > 0 ? (
             <div className="tablewrap">
               <table>
@@ -219,11 +199,10 @@ export function TestTab(props: {
             </div>
           ) : (
             <div className="empty" style={{ padding: 18 }}>
-              {rowFixed
-                ? 'La tabla aparecerá cuando se introduzca el 1RM medido.'
-                : `La tabla aparecerá cuando la curva y la velocidad en el 1RM (${vt}) sean válidas.`}
+              {tableMessage}
             </div>
           )}
+          {tableDiscards && <div className="note">{tableDiscards}</div>}
         </div>
 
         {comparison && (

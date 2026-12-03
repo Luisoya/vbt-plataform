@@ -33,7 +33,7 @@ export function StatusTab({ ex, pre, entries }: { ex: ExerciseConfig; pre: TestS
         <div className="note" style={{ marginTop: 0 }}>
           Diferencia (%) = ({vt} actual − {vt} de referencia del Pre-test) / {vt} de referencia × 100.{' '}
           {ex.model === 'row-fixed'
-            ? 'Referencia del remo: ecuación fija con %1RM = 100 · carga / 1RM del Pre-test (solo entre 0 y 100 % 1RM).'
+            ? 'Referencia del remo: regresión individual VMAX ~ %1RM del Pre-test con %1RM = 100 · carga / 1RM medido, solo dentro del rango de %1RM del Pre-test (no se extrapola).'
             : 'Referencia: curva individual del Pre-test, solo dentro del rango de cargas del Pre-test (no se extrapola).'}{' '}
           Indica cuánto más rápido o más lento se movió el deportista con esa carga respecto a su referencia; no es una medida absoluta de
           preparación física y una diferencia positiva no significa siempre mejor rendimiento.

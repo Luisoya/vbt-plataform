@@ -73,33 +73,15 @@ export function LoadVelocityChart({
   vt,
   label,
   reference,
-  extraLine,
 }: {
   curve: ChartCurve;
   vt: string;
   label?: string;
   reference?: ChartCurve & { label: string };
-  /** Curva adicional (p. ej., el modelo polinómico de la comparación), dibujada solo en el rango observado. */
-  extraLine?: { label: string; data: { x: number; y: number }[] } | null;
 }) {
   const datasets = [
     ...curveDatasets(curve, reference ? (label ?? '') : '', 'main'),
     ...(reference ? curveDatasets(reference, reference.label, 'reference') : []),
-    ...(extraLine
-      ? [
-          {
-            type: 'line',
-            label: extraLine.label,
-            data: extraLine.data,
-            borderColor: POS,
-            borderWidth: 2,
-            pointRadius: 0,
-            pointHitRadius: 0,
-            tension: 0,
-            order: 3,
-          },
-        ]
-      : []),
   ];
   return (
     <Chart

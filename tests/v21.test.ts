@@ -17,18 +17,10 @@ import { MIGRATIONS, openDb, SCHEMA_VERSION, type DB } from '../server/db.ts';
 import { createApp } from '../server/app.ts';
 import { readTForceZip } from '../server/tforce.ts';
 import { exportCycle, parseCsv, restoreCycle } from '../server/export.ts';
-import { estimateOneRM, linearFit, linearStatusReference, percentTable, seriesVelocityLoss } from '../shared/calc.ts';
-import { loadVelocityCurve, polyLoadAtVelocity } from '../shared/curve.ts';
+import { seriesVelocityLoss } from '../shared/calc.ts';
+import { intensityTable } from '../shared/intensityTable.ts';
+import { loadVelocityCurve } from '../shared/curve.ts';
 import { strFromU8, unzipSync } from 'fflate';
-import {
-  compareModels,
-  fDistUpperTail,
-  isDecreasingInRange,
-  linearModel,
-  MODEL_SELECTION,
-  polyModel,
-  selectByAdjustedR2,
-} from '../shared/modelSelection.ts';
 import { describe as describeStats, linearRegression } from '../shared/stats.ts';
 import { buildObservations, selectPairs, type AnalysisData } from '../shared/analysis.ts';
 
@@ -103,121 +95,6 @@ describe('renombrar temporadas y ciclos', () => {
     for (const t of ['athletes', 'test_points', 'test_params', 'sessions', 'status_entries', 'tforce_series', 'tforce_reps']) expect(count(t)).toBe(0);
     expect(db.pragma('foreign_key_check')).toEqual([]);
     expect(count('cycles')).toBe(1); // el ciclo 2 sigue
-  });
-});
-
-/* ============================== Bloque 2: comparación de modelos ============================== */
-describe('distribución F (valores críticos tabulados)', () => {
-  it.each([
-    [4.9646, 1, 10, 0.05],
-    [10.128, 1, 3, 0.05],
-    [18.513, 1, 2, 0.05],
-    [34.116, 1, 3, 0.01],
-    [3.4928, 2, 20, 0.05],
-    [1, 1, 1, 0.5],
-  ])('P(F(%d,%d) ≥ %f) ≈ %f', (F, d1, d2, p) => {
-    expect(fDistUpperTail(F, d1, d2)).toBeCloseTo(p, 4);
-  });
-  it('F = 0 → p = 1', () => expect(fDistUpperTail(0, 1, 5)).toBe(1));
-});
-
-describe('comparación lineal / polinómico y criterio de selección', () => {
-  it('el ajuste lineal coincide con linearFit (a, b, R²) y el R² ajustado con el cálculo a mano', () => {
-    const p = pts([[20, 1.5], [40, 1.3], [60, 1.05], [80, 0.82]]);
-    const lf = linearFit(p);
-    const lm = linearModel(p)!;
-    if (!lf.ok) throw new Error('fit');
-    expect(lm.coef[0]).toBeCloseTo(lf.a, 12);
-    expect(lm.coef[1]).toBeCloseTo(lf.b, 12);
-    expect(lm.r2).toBeCloseTo(lf.r2 as number, 12);
-    // R²aj = 1 − (1 − R²)(n − 1)/(n − 2)
-    expect(lm.r2adj).toBeCloseTo(1 - ((1 - (lf.r2 as number)) * 3) / 2, 12);
-  });
-
-  it('recupera exactamente un polinomio conocido', () => {
-    const f = (x: number) => 2 - 0.004 * x - 0.0001 * x * x;
-    const pm = polyModel(pts([10, 20, 30, 40, 50, 60].map((x) => [x, f(x)])))!;
-    expect(pm.coef[0]).toBeCloseTo(2, 9);
-    expect(pm.coef[1]).toBeCloseTo(-0.004, 9);
-    expect(pm.coef[2]).toBeCloseTo(-0.0001, 9);
-    expect(pm.r2).toBeCloseTo(1, 12);
-  });
-
-  it('regla única: casos A–D (sin umbral mínimo de mejora)', () => {
-    expect(selectByAdjustedR2(0.91, 0.94)).toBe('poly2'); // A: polinómico mayor
-    expect(selectByAdjustedR2(0.95, 0.92)).toBe('linear'); // B: lineal mayor
-    expect(selectByAdjustedR2(0.93, 0.93)).toBe('linear'); // C: iguales → lineal
-    expect(selectByAdjustedR2(0.92, 0.925)).toBe('poly2'); // D: mejora 0,005 < antiguo umbral 0,05 → polinómico
-  });
-
-  it('compareModels aplica exactamente la regla del R² ajustado (sin otros criterios)', () => {
-    const noise = [0.01, -0.012, 0.008, -0.006, 0.011, -0.009, 0.004];
-    const c = compareModels(pts([20, 30, 40, 50, 60, 70, 80].map((x, i) => [x, 1.8 - 0.012 * x + noise[i]])));
-    expect(c.poly).not.toBeNull();
-    expect(c.selected).toBe(c.poly!.r2adj! > c.linear!.r2adj! ? 'poly2' : 'linear');
-    expect(MODEL_SELECTION).toEqual({ smallSampleDf: 5 }); // ya no existen umbrales de selección
-  });
-
-  it('curvatura clara → polinómico (mayor R² ajustado)', () => {
-    const noise = [0.004, -0.003, 0.002, -0.004, 0.003, -0.002, 0.001, -0.001];
-    const f = (x: number) => 0.3 + 0.0002 * (x - 82) ** 2;
-    const c = compareModels(pts([10, 20, 30, 40, 50, 60, 70, 80].map((x, i) => [x, f(x) + noise[i]])));
-    expect(c.selected).toBe('poly2');
-    expect(c.poly!.r2adj!).toBeGreaterThan(c.linear!.r2adj!);
-  });
-
-  it('caso real (test progresivo 07/10): ΔR²aj = 0,018 (< antiguo umbral 0,05) → polinómico', () => {
-    const c = compareModels(pts([[20, 1.56], [40, 1.32], [60, 1.10], [80, 0.79], [90, 0.61], [95, 0.44], [100, 0.35]]));
-    expect(c.fTest!.p).toBeCloseTo(0.0142, 3);
-    expect(c.deltaR2adj!).toBeCloseTo(0.0178, 3);
-    expect(c.selected).toBe('poly2');
-  });
-
-  it('n = 4 y 4 cargas: el polinómico se compara (ya no exige 5 observaciones ni 4 cargas distintas)', () => {
-    const a = compareModels(pts([[20, 1.5], [40, 1.2], [60, 0.95], [80, 0.6]]));
-    expect(a.polyNotEvaluated).toBeNull();
-    expect(a.selected).toBe(a.poly!.r2adj! > a.linear!.r2adj! ? 'poly2' : 'linear');
-    // Cargas duplicadas (3 distintas, 6 observaciones): también se compara.
-    const b = compareModels(pts([[20, 1.5], [20, 1.52], [40, 1.2], [40, 1.18], [60, 0.9], [60, 0.92]]));
-    expect(b.polyNotEvaluated).toBeNull();
-    expect(b.selected).toBe(b.poly!.r2adj! > b.linear!.r2adj! ? 'poly2' : 'linear');
-  });
-
-  it('R² ajustado no calculable (n = 3: sin grados de libertad) → se mantiene el tratamiento: lineal', () => {
-    const c = compareModels(pts([[20, 1.5], [40, 1.2], [60, 0.8]]));
-    expect(c.poly!.r2adj).toBeNull();
-    expect(c.selected).toBe('linear');
-    expect(c.polyNotEvaluated).toMatch(/R² ajustado no calculable/);
-  });
-
-  it('la monotonía ya no condiciona la selección (solo se informa)', () => {
-    const f = (x: number) => 0.5 + 0.0004 * (x - 50) ** 2; // U con mínimo en 50 kg
-    const noise = [0.003, -0.002, 0.001, -0.003, 0.002, -0.001, 0.002];
-    const c = compareModels(pts([20, 30, 40, 50, 60, 70, 80].map((x, i) => [x, f(x) + noise[i]])));
-    expect(c.polyDecreasing).toBe(false);
-    expect(isDecreasingInRange(c.poly!)).toBe(false);
-    expect(c.selected).toBe('poly2');
-  });
-
-  it('datos degenerados: velocidades iguales, cargas iguales, valores no numéricos o negativos', () => {
-    expect(compareModels(pts([[20, 1], [40, 1], [60, 1], [80, 1], [100, 1]])).reasons[0]).toMatch(/R² no es calculable/);
-    expect(compareModels(pts([[50, 1], [50, 0.9], [50, 0.8]])).linear).toBeNull();
-    const c = compareModels([
-      { load: 20, velocity: 1.5 },
-      { load: null, velocity: 1.3 },
-      { load: 60, velocity: NaN },
-      { load: -10, velocity: 1 },
-      { load: 80, velocity: 0.8 },
-    ]);
-    expect(c.n).toBe(2);
-    expect(c.selected).toBe('linear');
-  });
-
-  it('el polinomio exacto (SSres = 0): sin prueba F inventada; R²aj = 1 > lineal → polinómico', () => {
-    const f = (x: number) => 2 - 0.004 * x - 0.0001 * x * x;
-    const c = compareModels(pts([10, 20, 30, 40, 50, 60].map((x) => [x, f(x)])));
-    expect(c.fTest).toBeNull();
-    expect(c.selected).toBe('poly2');
   });
 });
 
@@ -513,28 +390,14 @@ describe('módulo científico: observaciones, filtros y descartes', () => {
 });
 
 /* ============================== Curva con el modelo seleccionado ============================== */
-describe('curva carga-velocidad con el modelo seleccionado (1RM, tablas, seguimiento, estado, exportación)', () => {
-  // Parábola cóncava decreciente en 20–100 kg con un pequeño ruido → polinómico (mayor R² ajustado).
+describe('curva carga-velocidad polinómica (1RM, seguimiento, estado, exportación)', () => {
+  // Parábola cóncava decreciente en 20–100 kg con un pequeño ruido.
   const f = (x: number) => 1.8 - 0.006 * x - 0.00008 * x * x;
   const noise = [0.004, -0.003, 0.002, -0.004, 0.003, -0.002];
   const P = pts([20, 35, 50, 65, 80, 100].map((x, i) => [x, f(x) + noise[i]]));
 
-  it('lineal seleccionado: resultados idénticos a las funciones existentes', () => {
-    const lin = pts([[40, 1.2], [60, 1.02], [80, 0.86], [100, 0.7], [120, 0.55]]);
-    const c = loadVelocityCurve(lin, 0.32);
-    const lf = linearFit(lin);
-    expect(c.model).toBe(c.comparison.selected);
-    if (c.model === 'linear') {
-      expect(c.oneRM).toBe(estimateOneRM(lf, 0.32));
-      expect(c.table).toEqual(percentTable(lf, c.oneRM));
-      expect(c.velocityAt(70)).toBe(lf.ok ? lf.a + lf.b * 70 : null);
-      expect(c.statusReference(70)).toEqual(linearStatusReference(lf, 70));
-    }
-  });
-
-  it('polinómico seleccionado: 1RM = raíz de la rama decreciente; tabla, seguimiento y estado con la parábola', () => {
+  it('1RM = raíz de la rama decreciente; seguimiento y estado con la parábola', () => {
     const c = loadVelocityCurve(P, 0.32);
-    expect(c.model).toBe('poly2');
     expect(c.valid).toBe(true);
     const [a, b, cc] = c.fit!.coef;
     const at = (x: number) => a + b * x + cc * x * x;
@@ -543,40 +406,23 @@ describe('curva carga-velocidad con el modelo seleccionado (1RM, tablas, seguimi
     expect(b + 2 * cc * c.oneRM!).toBeLessThan(0);
     // Sin ruido, la raíz exacta de 1,8 − 0,006x − 0,00008x² = 0,32 es (−0,006 + √0,0005096)/0,00016 ≈ 103,59 kg.
     expect(c.oneRM!).toBeCloseTo(103.6, 0);
-    expect(c.table).toHaveLength(9);
-    for (const r of c.table) {
-      expect(r.load).toBeCloseTo((r.percent / 100) * c.oneRM!, 10);
-      expect(r.velocity).toBeCloseTo(at(r.load), 12);
-    }
     expect(c.velocityAt(70)).toBeCloseTo(at(70), 12);
     expect(c.statusReference(70)).toEqual({ ok: true, velocity: expect.closeTo(at(70), 12) });
     expect(c.statusReference(110)).toMatchObject({ ok: false, reason: expect.stringMatching(/fuera del rango/) });
   });
 
-  it('polinómico seleccionado no decreciente → curva no válida: sin 1RM, sin tabla, sin referencias (como la recta con pendiente positiva)', () => {
+  it('curva no decreciente (parábola con vértice dentro del rango) → no válida: sin 1RM ni referencias', () => {
     const g = (x: number) => 0.5 + 0.0004 * (x - 50) ** 2;
     const n2 = [0.003, -0.002, 0.001, -0.003, 0.002, -0.001, 0.002];
     const c = loadVelocityCurve(pts([20, 30, 40, 50, 60, 70, 80].map((x, i) => [x, g(x) + n2[i]])), 0.32);
-    expect(c.model).toBe('poly2');
     expect(c.valid).toBe(false);
     expect(c.oneRM).toBeNull();
-    expect(c.table).toEqual([]);
     expect(c.velocityAt(50)).toBeNull();
     expect(c.statusReference(50).ok).toBe(false);
     expect(c.warnings).toContain('non-decreasing-poly');
   });
 
-  it('polinómico que no alcanza la V1RM en su rama decreciente → 1RM no estimado', () => {
-    // Convexa con vértice en 60 kg y mínimo 0,98 m/s: nunca llega a 0,32 m/s.
-    const fit = { model: 'poly2' as const, n: 6, k: 2, coef: [1.7, -0.024, 0.0002], r2: 1, r2adj: 1, sse: 0, see: 0, minLoad: 20, maxLoad: 100 };
-    expect(polyLoadAtVelocity(fit, 0.32)).toBeNull();
-    // Velocidad alcanzable: raíz de la rama decreciente (izquierda del vértice en 60 kg).
-    const x = polyLoadAtVelocity(fit, 1.2)!;
-    expect(1.7 - 0.024 * x + 0.0002 * x * x).toBeCloseTo(1.2, 10);
-    expect(x).toBeLessThan(60);
-  });
-
-  it('exportación y %1RM del análisis usan el mismo modelo seleccionado que la interfaz', async () => {
+  it('exportación y %1RM del análisis usan la misma curva polinómica que la interfaz', async () => {
     const a = await addAthlete(1, 'squat', 'Pablo');
     for (const p of P) await request(app).post(`/api/athletes/${a.id}/tests/pre/points`).send({ load_kg: p.load, velocity_ms: p.velocity }).expect(201);
     const curve = loadVelocityCurve(P, 0.32);
@@ -585,9 +431,13 @@ describe('curva carga-velocidad con el modelo seleccionado (1RM, tablas, seguimi
     const pre = parseCsv(strFromU8(files['pretest.csv'])).find((r) => r.athlete_id === String(a.id))!;
     expect(pre.model).toBe('poly2');
     expect(Number(pre.c)).toBeCloseTo(curve.fit!.coef[2], 12);
+    expect(Number(pre.r2_adj)).toBeCloseTo(curve.fit!.r2adj!, 12);
+    // Sin columnas de la antigua comparación lineal / polinómica.
+    expect(Object.keys(pre).some((k) => k.startsWith('compared_') || k === 'best_model_by_criterion')).toBe(false);
     expect(Number(pre.one_rm_estimated_kg)).toBeCloseTo(curve.oneRM!, 9);
     const rows = parseCsv(strFromU8(files['intensity_table.csv'])).filter((r) => r.athlete_id === String(a.id) && r.test === 'pre');
-    expect(rows.map((r) => Number(r.velocity_ms))).toEqual(curve.table.map((t) => t.velocity));
+    // Tabla de intensidades: método V ~ %1RM con el 1RM estimado por la curva polinómica.
+    expect(rows.map((r) => Number(r.velocity_ms))).toEqual(intensityTable(P, curve.oneRM).rows.map((t) => t.velocity));
     const an = (await request(app).get('/api/analysis/data?exercise=squat').expect(200)).body;
     expect(an.athletes[0].one_rm_pre_kg).toBeCloseTo(curve.oneRM!, 9);
     expect(an.athletes[0].one_rm_source).toMatch(/polinómica/);

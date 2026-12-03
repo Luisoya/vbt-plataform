@@ -9,7 +9,9 @@ import { MIGRATIONS, openDb, SCHEMA_VERSION, type DB } from '../server/db.ts';
 import { createApp } from '../server/app.ts';
 import { normKey, readTForceZip, ZipRejectedError } from '../server/tforce.ts';
 import { exportCycle, parseCsv, restoreCycle } from '../server/export.ts';
-import { linearFit, linearStatusReference, rowStatusReference, statusDifferencePercent } from '../shared/calc.ts';
+import { statusDifferencePercent } from '../shared/calc.ts';
+import { loadVelocityCurve } from '../shared/curve.ts';
+import { intensityFit, INTENSITY_PERCENTS, rowRegressionReference } from '../shared/intensityTable.ts';
 
 const FIXTURE = new Uint8Array(fs.readFileSync(path.join(import.meta.dirname, 'fixtures', 'Luis_de_Oya.zip')));
 
@@ -501,14 +503,19 @@ describe('estado del deportista: referencia y diferencia porcentual', () => {
     expect(statusDifferencePercent(null, 0.72)).toBeNull();
   });
 
-  it('«sin referencia» fuera del rango del Pre-test (sentadilla/banca) o fuera de 0–100 % (remo)', () => {
-    const fit = linearFit([{ load: 40, velocity: 1.2 }, { load: 60, velocity: 1.0 }, { load: 80, velocity: 0.8 }]);
-    expect(linearStatusReference(fit, 60)).toEqual({ ok: true, velocity: expect.closeTo(1.0, 10) });
-    expect(linearStatusReference(fit, 85)).toMatchObject({ ok: false, reason: expect.stringMatching(/fuera del rango/) });
-    expect(linearStatusReference(linearFit([]), 60)).toMatchObject({ ok: false, reason: expect.stringMatching(/no hay Pre-test/) });
-    expect(rowStatusReference(45, 90)).toEqual({ ok: true, velocity: expect.closeTo(1.7644, 4) });
-    expect(rowStatusReference(100, 90)).toMatchObject({ ok: false, reason: expect.stringMatching(/fuera del rango/) });
-    expect(rowStatusReference(45, null)).toMatchObject({ ok: false, reason: expect.stringMatching(/1RM/) });
+  it('«sin referencia» fuera del rango del Pre-test (sentadilla/banca: cargas; remo: %1RM de su regresión individual)', () => {
+    const curve = loadVelocityCurve([{ load: 40, velocity: 1.2 }, { load: 60, velocity: 1.0 }, { load: 80, velocity: 0.75 }], 0.32);
+    expect(curve.statusReference(60)).toEqual({ ok: true, velocity: expect.closeTo(1.0, 10) });
+    expect(curve.statusReference(85)).toMatchObject({ ok: false, reason: expect.stringMatching(/fuera del rango/) });
+    expect(loadVelocityCurve([], 0.32).statusReference(60)).toMatchObject({ ok: false, reason: expect.stringMatching(/no hay Pre-test/) });
+    // Remo: regresión VMAX = 3,6 − 0,045·% + 0,00015·%² del Pre-test (1RM medido 90 kg, observado 30–70 % 1RM).
+    const v = (pc: number) => 3.6 - 0.045 * pc + 0.00015 * pc * pc;
+    const row = intensityFit([27, 36, 45, 54, 63].map((kg) => ({ load: kg, velocity: v((100 * kg) / 90) })), 90);
+    expect(rowRegressionReference(row, 45, 'observed')).toEqual({ ok: true, velocity: expect.closeTo(v(50), 10) });
+    expect(rowRegressionReference(row, 72, 'observed')).toMatchObject({ ok: false, reason: expect.stringMatching(/fuera del rango del Pre-test/) });
+    expect(rowRegressionReference(row, 72, 'up-to-100')).toEqual({ ok: true, velocity: expect.closeTo(v(80), 10) });
+    expect(rowRegressionReference(row, 95, 'up-to-100')).toMatchObject({ ok: false, reason: expect.stringMatching(/fuera del rango 0–100/) });
+    expect(rowRegressionReference(intensityFit([{ load: 45, velocity: 1.8 }], null), 45, 'observed')).toMatchObject({ ok: false, reason: expect.stringMatching(/1RM/) });
   });
 });
 
@@ -541,16 +548,18 @@ describe('exportar ciclo', () => {
     const files = unzipSync(new Uint8Array(r.body as Buffer));
     const manifest = JSON.parse(strFromU8(files['manifest.json']));
     expect(manifest).toMatchObject({ format: 'vbt-cycle-export', format_version: 1, cycle: { id: 1, number: 1 }, season: { year: new Date().getFullYear() } });
-    expect(manifest.formulas.row.coefficients).toEqual({ c2: 0.00016693, c1: -0.04524761, c0: 3.60940856 });
+    expect(manifest.formulas.row.model).toBe('row-pct1rm-poly2');
+    expect(manifest.intensity_percents).toEqual([...INTENSITY_PERCENTS]);
     for (const f of manifest.files) expect(files[f]).toBeDefined();
     expect(parseCsv(strFromU8(files['loads_velocities.csv']))).toHaveLength(47);
     expect(parseCsv(strFromU8(files['athletes.csv']))).toHaveLength(2);
     const pre = parseCsv(strFromU8(files['pretest.csv']));
-    expect(pre.find((x) => x.model === 'row-fixed')).toMatchObject({ one_rm_kg: '90' });
+    expect(pre.find((x) => x.model === 'row-pct1rm-poly2')).toMatchObject({ one_rm_kg: '90' });
     const tracking = parseCsv(strFromU8(files['tracking.csv']));
     expect(tracking.find((x) => x.label_or_date === 'S, "1"')).toMatchObject({ v1_ms: '1.7', v2_ms: '1.4' });
-    expect(parseCsv(strFromU8(files['intensity_table.csv'])).filter((x) => x.test === 'pre').map((x) => x.percent).slice(0, 9)).toEqual(
-      ['40', '45', '50', '55', '60', '65', '70', '75', '80'],
+    // Sentadilla (7 pares, 1RM estimado): 30–90 %. Remo con 1 solo par: sin tabla (mínimo 3 pares).
+    expect(parseCsv(strFromU8(files['intensity_table.csv'])).filter((x) => x.test === 'pre').map((x) => x.percent)).toEqual(
+      INTENSITY_PERCENTS.map(String),
     );
   });
 

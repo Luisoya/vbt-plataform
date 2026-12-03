@@ -1,27 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import {
-  PERCENTS,
-  ROW_EQUATION,
-  ROW_MAX_VELOCITY,
-  ROW_MIN_VELOCITY,
-  rowPercentAtVelocity,
-  rowPercentOfLoad,
-  rowPercentTable,
-  rowReferenceVelocity,
-  rowVelocityAtPercent,
-  estimateOneRM,
-  isValidCurve,
-  linearFit,
-  percentTable,
-  referenceVelocity,
-  testWarnings,
-  trackingDifference,
-  type FitOk,
-  commonLoadComparison,
-  effortIndex,
-  velocityLossPercent,
-} from '../shared/calc.ts';
-import linearBaseline from './fixtures/linear-baseline.json' with { type: 'json' };
+import { commonLoadComparison, effortIndex, velocityLossPercent } from '../shared/calc.ts';
+import { curveAt, isDecreasingInRange, loadVelocityCurve, polyFit, polyLoadAtVelocity } from '../shared/curve.ts';
+import { intensityTable } from '../shared/intensityTable.ts';
 
 describe('comparación pre/post en cargas comunes', () => {
   it('solo cargas presentes en ambos tests, ordenadas, con cambio absoluto y relativo', () => {
@@ -85,275 +65,108 @@ describe('pérdida de velocidad e índice de esfuerzo (Rodríguez-Rosell et al.,
   });
 });
 
-/*
- * Caso de referencia: (40; 1,20), (60; 1,02), (80; 0,86), (100; 0,70), (120; 0,55)
- *
- * Cálculo a mano:
- *   x̄ = 80, ȳ = 4,33 / 5 = 0,866
- *   Sxx = 1600 + 400 + 0 + 400 + 1600 = 4000
- *   Sxy = −40·0,334 − 20·0,154 + 0 + 20·(−0,166) + 40·(−0,316) = −32,4
- *   b = −32,4 / 4000 = −0,0081 ;  a = 0,866 + 0,0081·80 = 1,514
- *   Predichos: 1,190 1,028 0,866 0,704 0,542 → residuos 0,010 −0,008 −0,006 −0,004 0,008
- *   SSres = 0,00028 ;  SStot = 0,26272 ;  R² = 1 − 0,00028/0,26272 = 0,998934226...
- *   1RM (V1RM = 0,32) = (0,32 − 1,514) / −0,0081 = 147,4074 kg
- */
-const REF = [
-  { load: 40, velocity: 1.2 },
-  { load: 60, velocity: 1.02 },
-  { load: 80, velocity: 0.86 },
-  { load: 100, velocity: 0.7 },
-  { load: 120, velocity: 0.55 },
-];
-const A = 1.514;
-const B = -0.0081;
-const R2 = 1 - 0.00028 / 0.26272;
-const ONE_RM = (0.32 - 1.514) / -0.0081;
+/* ===================== Curva carga-velocidad polinómica (sentadilla y press de banca) ===================== */
 
-/** Método independiente: ecuaciones normales con sumatorios brutos (Σx, Σy, Σxy, Σx², Σy²). */
-function normalEquations(pts: { load: number; velocity: number }[]) {
-  const n = pts.length;
-  let sx = 0, sy = 0, sxy = 0, sxx = 0, syy = 0;
-  for (const { load: x, velocity: y } of pts) {
-    sx += x; sy += y; sxy += x * y; sxx += x * x; syy += y * y;
-  }
-  const b = (n * sxy - sx * sy) / (n * sxx - sx * sx);
-  const a = (sy - b * sx) / n;
-  const r = (n * sxy - sx * sy) / Math.sqrt((n * sxx - sx * sx) * (n * syy - sy * sy));
-  return { a, b, r2: r * r };
-}
+const pts = (rows: [number, number][]) => rows.map(([load, velocity]) => ({ load, velocity }));
+// Parábola conocida: V = 1,6 − 0,004·C − 0,00006·C² (decreciente para C > 0).
+const g = (x: number) => 1.6 - 0.004 * x - 0.00006 * x * x;
+const EXACT = pts([20, 40, 60, 80, 100].map((x) => [x, g(x)]));
 
-function okFit(): FitOk {
-  const f = linearFit(REF);
-  if (!f.ok) throw new Error('el ajuste de referencia debería ser válido');
-  return f;
-}
-
-describe('linearFit · caso de referencia', () => {
-  it('a, b y R² coinciden con el cálculo a mano', () => {
-    const f = okFit();
+describe('curva polinómica · ajuste', () => {
+  it('recupera exactamente un polinomio conocido (a, b, c, R² = 1)', () => {
+    const f = polyFit(EXACT)!;
+    expect(f.coef[0]).toBeCloseTo(1.6, 10);
+    expect(f.coef[1]).toBeCloseTo(-0.004, 12);
+    expect(f.coef[2]).toBeCloseTo(-0.00006, 14);
+    expect(f.r2).toBeCloseTo(1, 12);
     expect(f.n).toBe(5);
-    expect(f.a).toBeCloseTo(A, 10);
-    expect(f.b).toBeCloseTo(B, 12);
-    expect(f.r2).toBeCloseTo(R2, 10);
-    expect(f.r2).toBeCloseTo(0.998934, 6);
+    expect([f.minLoad, f.maxLoad]).toEqual([20, 100]);
+    expect(isDecreasingInRange(f)).toBe(true);
   });
 
-  it('a, b y R² coinciden con un método de cálculo independiente (ecuaciones normales)', () => {
-    const f = okFit();
-    const ind = normalEquations(REF);
-    expect(f.a).toBeCloseTo(ind.a, 10);
-    expect(f.b).toBeCloseTo(ind.b, 12);
-    expect(f.r2).toBeCloseTo(ind.r2, 10);
-  });
-
-  it('1RM con V1RM = 0,32 m/s', () => {
-    const rm = estimateOneRM(okFit(), 0.32);
-    expect(rm).not.toBeNull();
-    expect(rm!).toBeCloseTo(ONE_RM, 8);
-    expect(rm!).toBeCloseTo(147.4074, 4);
-  });
-
-  it('1RM con V1RM = 0,16 m/s (press de banca)', () => {
-    expect(estimateOneRM(okFit(), 0.16)!).toBeCloseTo((0.16 - A) / B, 8);
+  it('coincide con un método independiente (ecuaciones normales por la regla de Cramer) con datos con ruido', () => {
+    const P = pts([[20, 1.56], [40, 1.322], [60, 1.099], [80, 0.788], [90, 0.606], [95, 0.44], [100, 0.346]]);
+    const S = [0, 1, 2, 3, 4].map((k) => P.reduce((s, p) => s + p.load ** k, 0));
+    const T = [0, 1, 2].map((k) => P.reduce((s, p) => s + p.load ** k * p.velocity, 0));
+    const M = [[S[0], S[1], S[2]], [S[1], S[2], S[3]], [S[2], S[3], S[4]]];
+    const det = (m: number[][]) =>
+      m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    const D = det(M);
+    const sol = [0, 1, 2].map((j) => det(M.map((row, i) => row.map((v, k) => (k === j ? T[i] : v)))) / D);
+    const f = polyFit(P)!;
+    for (const x of [20, 55, 100]) expect(curveAt(f, x)).toBeCloseTo(sol[0] + sol[1] * x + sol[2] * x * x, 9);
   });
 
   it('ignora pares incompletos o no positivos', () => {
-    const f = linearFit([...REF, { load: null, velocity: 0.5 }, { load: 90, velocity: undefined }, { load: -5, velocity: 1 }]);
+    const f = polyFit([...EXACT, { load: null, velocity: 1 }, { load: 50, velocity: 0 }, { load: -10, velocity: 1 }])!;
     expect(f.n).toBe(5);
-    expect(f.ok && f.a).toBeCloseTo(A, 10);
-  });
-
-  it('5 cargas → sin aviso de estimación poco robusta', () => {
-    expect(testWarnings(okFit(), 0.32)).toEqual([]);
+    expect(f.coef[2]).toBeCloseTo(-0.00006, 14);
   });
 });
 
-describe('percentTable · 40–80 % 1RM', () => {
-  it('9 filas (40…80 en pasos del 5 %), cargas = %·1RM y velocidades sobre la recta', () => {
-    const f = okFit();
-    const rm = estimateOneRM(f, 0.32)!;
-    const t = percentTable(f, rm);
-    expect(t.map((r) => r.percent)).toEqual([40, 45, 50, 55, 60, 65, 70, 75, 80]);
-    for (const row of t) {
-      const load = (row.percent / 100) * ONE_RM;
-      expect(row.load).toBeCloseTo(load, 8);
-      expect(row.velocity).toBeCloseTo(A + B * load, 10);
+describe('curva polinómica · 1RM, seguimiento y estado', () => {
+  it('1RM = carga en la que la curva alcanza la V1RM (rama decreciente)', () => {
+    const c = loadVelocityCurve(EXACT, 0.32);
+    // Raíz exacta de 1,6 − 0,004x − 0,00006x² = 0,32 → x = (−0,004 + √(0,000016 + 0,0003072)) / 0,00012
+    const x = (-0.004 + Math.sqrt(0.000016 + 4 * 0.00006 * 1.28)) / 0.00012;
+    expect(c.oneRM!).toBeCloseTo(x, 8);
+    expect(curveAt(c.fit!, c.oneRM!)).toBeCloseTo(0.32, 10);
+    expect(loadVelocityCurve(EXACT, 0.16).oneRM!).toBeGreaterThan(c.oneRM!);
+    expect(c.warnings).toEqual([]);
+  });
+
+  it('seguimiento con la curva; estado solo dentro del rango de cargas del Pre-test', () => {
+    const c = loadVelocityCurve(EXACT, 0.32);
+    expect(c.velocityAt(70)).toBeCloseTo(g(70), 12);
+    expect(c.velocityAt(110)).toBeCloseTo(g(110), 12);
+    expect(c.statusReference(70)).toEqual({ ok: true, velocity: expect.closeTo(g(70), 12) });
+    expect(c.statusReference(110)).toMatchObject({ ok: false, reason: expect.stringMatching(/fuera del rango/) });
+    expect(c.velocityAt(null)).toBeNull();
+  });
+
+  it('curva que no alcanza la V1RM en su rama decreciente → sin 1RM', () => {
+    expect(polyLoadAtVelocity({ coef: [1.7, -0.024, 0.0002] }, 0.32)).toBeNull();
+    const x = polyLoadAtVelocity({ coef: [1.7, -0.024, 0.0002] }, 1.2)!;
+    expect(1.7 - 0.024 * x + 0.0002 * x * x).toBeCloseTo(1.2, 10);
+  });
+});
+
+describe('curva polinómica · casos límite', () => {
+  it('menos de 3 pares o menos de 3 cargas distintas → no calcula', () => {
+    for (const P of [[], pts([[40, 1.2]]), pts([[40, 1.2], [60, 1.0]]), pts([[40, 1.2], [40, 1.21], [60, 1.0], [60, 1.01]])]) {
+      const c = loadVelocityCurve(P, 0.32);
+      expect(c.fit).toBeNull();
+      expect(c.valid).toBe(false);
+      expect(c.oneRM).toBeNull();
+      expect(c.warnings).toContain('insufficient-points');
+      expect(c.velocityAt(50)).toBeNull();
+      expect(c.statusReference(50)).toMatchObject({ ok: false, reason: expect.stringMatching(/no hay Pre-test/) });
     }
-    // Comprobaciones puntuales a mano: 40 % → 58,9630 kg, 1,0364 m/s ; 50 % → 73,7037 kg, 0,9170 m/s ; 80 % → 117,9259 kg, 0,5588 m/s
-    expect(t[0].load).toBeCloseTo(58.963, 3);
-    expect(t[0].velocity).toBeCloseTo(1.0364, 4);
-    expect(t[2].load).toBeCloseTo(73.7037, 4);
-    expect(t[2].velocity).toBeCloseTo(0.917, 4);
-    expect(t[8].load).toBeCloseTo(117.9259, 4);
-    expect(t[8].velocity).toBeCloseTo(0.5588, 4);
   });
 
-  it('vacía si no hay 1RM', () => {
-    expect(percentTable(okFit(), null)).toEqual([]);
-  });
-});
-
-describe('Seguimiento · diferencia respecto a la curva del pre-test', () => {
-  it('referencia = a_pre + b_pre · carga', () => {
-    expect(referenceVelocity(okFit(), 90)).toBeCloseTo(A + B * 90, 12); // 0,785
+  it('3 cargas → calcula con aviso de estimación poco robusta', () => {
+    const c = loadVelocityCurve(pts([[40, 1.2], [70, 0.95], [100, 0.6]]), 0.32);
+    expect(c.fit).not.toBeNull();
+    expect(c.warnings).toContain('few-points');
   });
 
-  it('diferencia positiva con signo y valor correctos', () => {
-    // ref(80) = 0,866 → 0,90 − 0,866 = +0,034
-    const d = trackingDifference(okFit(), 80, 0.9)!;
-    expect(d).toBeGreaterThan(0);
-    expect(d).toBeCloseTo(0.034, 10);
+  it('curva no decreciente → aviso, sin 1RM, sin tabla ni referencias', () => {
+    const P = pts([[40, 0.5], [60, 0.6], [80, 0.7], [100, 0.8]]);
+    const c = loadVelocityCurve(P, 0.32);
+    expect(c.valid).toBe(false);
+    expect(c.warnings).toContain('non-decreasing-poly');
+    expect(c.oneRM).toBeNull();
+    expect(intensityTable(P, c.oneRM).rows).toEqual([]);
+    expect(c.velocityAt(60)).toBeNull();
+    expect(c.statusReference(60).ok).toBe(false);
   });
 
-  it('diferencia negativa con signo y valor correctos', () => {
-    // ref(100) = 0,704 → 0,65 − 0,704 = −0,054
-    const d = trackingDifference(okFit(), 100, 0.65)!;
-    expect(d).toBeLessThan(0);
-    expect(d).toBeCloseTo(-0.054, 10);
-  });
-
-  it('diferencia nula cuando la velocidad coincide con la referencia', () => {
-    expect(trackingDifference(okFit(), 80, 0.866)).toBeCloseTo(0, 12);
-  });
-
-  it('sin curva de pre-test válida no se calculan diferencias', () => {
-    expect(trackingDifference(linearFit([{ load: 80, velocity: 0.8 }]), 80, 0.9)).toBeNull();
-    expect(trackingDifference(linearFit([{ load: 40, velocity: 0.5 }, { load: 80, velocity: 0.9 }]), 80, 0.9)).toBeNull();
-  });
-
-  it('sin carga o sin velocidad de la 1.ª repetición → null', () => {
-    expect(trackingDifference(okFit(), null, 0.9)).toBeNull();
-    expect(trackingDifference(okFit(), 80, null)).toBeNull();
-  });
-});
-
-describe('Casos límite', () => {
-  it('menos de 2 puntos → no calcula', () => {
-    const f0 = linearFit([]);
-    const f1 = linearFit([{ load: 60, velocity: 1 }]);
-    expect(f0.ok).toBe(false);
-    expect(f1.ok).toBe(false);
-    expect(!f1.ok && f1.reason).toBe('insufficient-points');
-    expect(estimateOneRM(f1, 0.32)).toBeNull();
-    expect(testWarnings(f1, 0.32)).toEqual(['insufficient-points']);
-  });
-
-  it('2 o 3 cargas → calcula con aviso de estimación poco robusta', () => {
-    const f = linearFit(REF.slice(0, 3));
-    expect(f.ok).toBe(true);
-    expect(testWarnings(f, 0.32)).toEqual(['few-points']);
-  });
-
-  it('cargas iguales → no calcula', () => {
-    const f = linearFit([{ load: 80, velocity: 0.9 }, { load: 80, velocity: 0.85 }, { load: 80, velocity: 0.8 }]);
-    expect(f.ok).toBe(false);
-    expect(!f.ok && f.reason).toBe('equal-loads');
-    expect(estimateOneRM(f, 0.32)).toBeNull();
-    expect(testWarnings(f, 0.32)).toEqual(['equal-loads']);
-  });
-
-  it('pendiente positiva → aviso, sin 1RM ni tabla', () => {
-    const f = linearFit([
-      { load: 40, velocity: 0.5 },
-      { load: 60, velocity: 0.6 },
-      { load: 80, velocity: 0.7 },
-      { load: 100, velocity: 0.8 },
-    ]);
-    expect(f.ok).toBe(true);
-    expect(f.ok && f.b).toBeGreaterThan(0);
-    expect(isValidCurve(f)).toBe(false);
-    expect(testWarnings(f, 0.32)).toContain('non-negative-slope');
-    expect(estimateOneRM(f, 0.32)).toBeNull();
-    expect(percentTable(f, estimateOneRM(f, 0.32))).toEqual([]);
-  });
-
-  it('V1RM vacío (remo tumbado sin VMAX en 1RM) → sin 1RM, sin tabla y aviso', () => {
-    const f = okFit();
+  it('V1RM vacía o no positiva → sin 1RM, sin tabla y aviso', () => {
     for (const v of [null, undefined, Number.NaN, 0]) {
-      expect(estimateOneRM(f, v)).toBeNull();
-      expect(percentTable(f, estimateOneRM(f, v))).toEqual([]);
-      expect(testWarnings(f, v)).toEqual(['missing-v1rm']);
+      const c = loadVelocityCurve(EXACT, v);
+      expect(c.oneRM).toBeNull();
+      expect(intensityTable(EXACT, c.oneRM).rows).toEqual([]);
+      expect(c.warnings).toEqual(['missing-v1rm']);
     }
-  });
-
-  it('V1RM ≥ a → 1RM no positivo → null y aviso', () => {
-    expect(estimateOneRM(okFit(), 1.6)).toBeNull();
-    expect(testWarnings(okFit(), 1.6)).toEqual(['invalid-one-rm']);
-  });
-});
-
-/* ===================== Remo tumbado: ecuación fija (VMAX) ===================== */
-
-describe('remo tumbado · ecuación fija PV = 0,00016693·L² − 0,04524761·L + 3,60940856', () => {
-  it('reproduce los valores de control (±0,0001 m/s)', () => {
-    const control: [number, number][] = [[40, 2.0666], [50, 1.7644], [60, 1.4955], [70, 1.26], [80, 1.058], [100, 0.7539]];
-    for (const [L, pv] of control) expect(rowVelocityAtPercent(L)!).toBeCloseTo(pv, 4);
-    // Cálculo a mano en 40 %: 0,00016693·1600 = 0,267088; −0,04524761·40 = −1,8099044; + 3,60940856 = 2,06659216
-    expect(rowVelocityAtPercent(40)).toBeCloseTo(2.06659216, 10);
-  });
-
-  it('inversa con la raíz menor: PV 1,5 → 59,82 %; PV 1,0 → 83,22 %; ida y vuelta exacta', () => {
-    expect(rowPercentAtVelocity(1.5)!).toBeCloseTo(59.82, 2);
-    expect(rowPercentAtVelocity(1.0)!).toBeCloseTo(83.22, 2);
-    for (const L of [5, 40, 62.5, 99.9]) expect(rowPercentAtVelocity(rowVelocityAtPercent(L))!).toBeCloseTo(L, 9);
-    expect(rowPercentAtVelocity(ROW_MIN_VELOCITY)).toBeCloseTo(100, 9);
-  });
-
-  it('rango válido 0 < L ≤ 100 (PV entre 0,7539 y 3,6094): fuera de rango no se extrapola', () => {
-    expect(ROW_MIN_VELOCITY).toBeCloseTo(0.7539, 4);
-    expect(ROW_MAX_VELOCITY).toBeCloseTo(3.6094, 4);
-    expect(rowVelocityAtPercent(0)).toBeNull();
-    expect(rowVelocityAtPercent(-5)).toBeNull();
-    expect(rowVelocityAtPercent(100.01)).toBeNull();
-    expect(rowVelocityAtPercent(135.5)).toBeNull();
-    expect(rowPercentAtVelocity(0.6)).toBeNull(); // por debajo del 100 % (incluye el mínimo de la parábola, 0,543)
-    expect(rowPercentAtVelocity(0.5)).toBeNull(); // discriminante negativo
-    expect(rowPercentAtVelocity(3.7)).toBeNull(); // L ≤ 0
-    expect(rowPercentAtVelocity(Number.NaN)).toBeNull();
-    // El mínimo de la parábola está en L ≈ 135,5 % (PV ≈ 0,543), fuera del rango útil.
-    const Lmin = -ROW_EQUATION.c1 / (2 * ROW_EQUATION.c2);
-    expect(Lmin).toBeCloseTo(135.53, 2);
-  });
-
-  it('kg ↔ %1RM con el 1RM medido; referencia y tabla 40–80 %', () => {
-    expect(rowPercentOfLoad(45, 90)).toBeCloseTo(50, 12);
-    expect(rowPercentOfLoad(45, null)).toBeNull();
-    const ok = rowReferenceVelocity(45, 90);
-    expect(ok.ok && ok.velocity).toBeCloseTo(1.7644, 4);
-    expect(rowReferenceVelocity(95, 90)).toMatchObject({ ok: false, reason: 'out-of-range' });
-    expect(rowReferenceVelocity(45, null)).toMatchObject({ ok: false, reason: 'missing-one-rm' });
-    const t = rowPercentTable(90);
-    expect(t.map((r) => r.percent)).toEqual([40, 45, 50, 55, 60, 65, 70, 75, 80]);
-    expect(t[0]).toMatchObject({ load: 36 });
-    expect(t[0].velocity).toBeCloseTo(2.0666, 4);
-    expect(t[8].load).toBeCloseTo(72, 12);
-    expect(t[8].velocity).toBeCloseTo(1.058, 4);
-    expect(rowPercentTable(null)).toEqual([]);
-  });
-});
-
-/* ===================== No regresión: sentadilla y press de banca ===================== */
-
-describe('no regresión del modelo lineal (resultados capturados antes de la actualización)', () => {
-  for (const c of linearBaseline) {
-    it(c.name, () => {
-      const fit = linearFit(c.points.map(([load, velocity]) => ({ load, velocity })));
-      if (fit.ok) expect({ a: fit.a, b: fit.b, r2: fit.r2, n: fit.n }).toEqual(c.fit);
-      else expect({ reason: fit.reason }).toEqual(c.fit);
-      const oneRM = estimateOneRM(fit, c.v1rm);
-      expect(oneRM).toEqual(c.oneRM);
-      // La tabla ahora empieza en el 40 %: las filas 50–80 % deben ser idénticas a las de antes.
-      const table = percentTable(fit, oneRM).filter((r) => r.percent >= 50);
-      expect(table).toEqual(c.table);
-      for (const r of c.reference) {
-        expect(referenceVelocity(fit, r.load)).toEqual(r.ref);
-        expect(trackingDifference(fit, r.load, 1.0)).toEqual(r.diff);
-      }
-      expect(testWarnings(fit, c.v1rm)).toEqual(c.warnings);
-    });
-  }
-
-  it('la tabla tiene exactamente los 9 porcentajes 40–80 %', () => {
-    expect([...PERCENTS]).toEqual([40, 45, 50, 55, 60, 65, 70, 75, 80]);
   });
 });

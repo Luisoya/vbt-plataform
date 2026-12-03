@@ -15,14 +15,16 @@ export interface ExerciseConfig {
   velocityName: string;
   /** V1RM por defecto (m/s). null = sin valor por defecto validado. */
   defaultV1rm: number | null;
-  /** Fuente mostrada bajo el campo V1RM (modelo lineal) o el 1RM medido (ecuación fija del remo). */
+  /** Fuente mostrada bajo el campo V1RM (curva polinómica) o el 1RM medido (regresión VMAX ~ %1RM del remo). */
   v1rmSource: string;
   /**
-   * Cálculo de la curva (documentado en shared/calc.ts; nunca se reutiliza entre ejercicios):
-   *  - 'linear':    sentadilla y press de banca · VMP. Recta individual V = a + b·Carga; 1RM estimado con la V1RM.
-   *  - 'row-fixed': remo tumbado · VMAX. Ecuación fija PV = f(%1RM) con el 1RM medido; sin regresión individual.
+   * Cálculo de la curva (nunca se reutiliza entre ejercicios):
+   *  - 'poly2':     sentadilla y press de banca · VMP. Curva polinómica V = a + b·Carga + c·Carga² (shared/curve.ts);
+   *    1RM estimado con la V1RM.
+   *  - 'row-fixed': remo tumbado · VMAX. Regresión individual VMAX ~ %1RM (2.º grado) con el 1RM medido
+   *    (shared/intensityTable.ts). El identificador se conserva por compatibilidad; ya no hay ecuación fija.
    */
-  model: 'linear' | 'row-fixed';
+  model: 'poly2' | 'row-fixed';
 }
 
 export const EXERCISE_KEYS: ExerciseKey[] = ['squat', 'bench', 'row'];
@@ -38,7 +40,7 @@ export const EXERCISES: Record<ExerciseKey, ExerciseConfig> = {
     defaultV1rm: 0.32,
     v1rmSource:
       'Valor por defecto 0,32 m/s: velocidad media en el 1RM de 0,32 ± 0,03 m/s (Sánchez-Medina et al., 2017).',
-    model: 'linear',
+    model: 'poly2',
   },
   bench: {
     key: 'bench',
@@ -49,7 +51,7 @@ export const EXERCISES: Record<ExerciseKey, ExerciseConfig> = {
     defaultV1rm: 0.16,
     v1rmSource:
       'Valor por defecto 0,16 m/s: velocidad media en el 1RM de 0,16 ± 0,04 m/s (González-Badillo y Sánchez-Medina, 2010).',
-    model: 'linear',
+    model: 'poly2',
   },
   row: {
     key: 'row',
@@ -59,7 +61,7 @@ export const EXERCISES: Record<ExerciseKey, ExerciseConfig> = {
     velocityName: 'velocidad máxima (VMAX)',
     defaultV1rm: null,
     v1rmSource:
-      'Ecuación fija del remo tumbado: VMAX = 0,00016693·%1RM² − 0,04524761·%1RM + 3,60940856, válida entre el 0 y el 100 % 1RM (Rodríguez-Rosell, Romero, Osuna y Jiménez, 2026, pendiente de publicación). Introduce el 1RM medido para pasar de %1RM a kg.',
+      'Remo tumbado: regresión individual polinómica de 2.º grado VMAX = a·%1RM² + b·%1RM + c con %1RM = 100 · carga / 1RM medido (mínimo 3 pares). Introduce el 1RM medido para calcularla.',
     model: 'row-fixed',
   },
 };

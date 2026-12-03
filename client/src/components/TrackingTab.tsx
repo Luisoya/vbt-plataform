@@ -42,7 +42,7 @@ export function TrackingTab(props: {
     });
 
   // Referencia: SIEMPRE la curva del pre-test de este deportista.
-  // (sentadilla y press de banca: recta; remo tumbado: polinomio de 2.º grado).
+  // (sentadilla y press de banca: curva polinómica carga-velocidad; remo tumbado: regresión VMAX ~ %1RM).
   const preCalc = useMemo(() => computeTest(ex, pre), [ex, pre]);
   const valid = preCalc.validCurve;
 
@@ -105,8 +105,8 @@ export function TrackingTab(props: {
       ) : (
         <div className="warn">
           {ex.model === 'row-fixed'
-            ? 'Falta el 1RM medido del pre-test: sin él no se puede pasar de kg a %1RM en la ecuación del remo.'
-            : 'No hay una curva de pre-test válida (se necesitan al menos 2 cargas distintas y pendiente negativa).'}{' '}
+            ? 'No hay regresión VMAX ~ %1RM del pre-test: hacen falta el 1RM medido y al menos 3 pares con 3 %1RM distintos.'
+            : 'No hay una curva de pre-test válida (se necesitan al menos 3 cargas distintas y una curva decreciente).'}{' '}
           Introduce los datos del pre-test para calcular la velocidad de referencia y las diferencias.
         </div>
       )}

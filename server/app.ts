@@ -603,11 +603,10 @@ export function createApp(db: DB) {
           load_kg: number | null;
           velocity_ms: number | null;
         }>;
-        // Mismo modelo seleccionado que la ficha del Pre-test (shared/curve.ts).
+        // Misma curva polinómica que la ficha del Pre-test (shared/curve.ts).
         const curve = loadVelocityCurve(pts.map((p) => ({ load: p.load_kg, velocity: p.velocity_ms })), prm?.v1rm_ms ?? null);
         oneRm = curve.oneRM;
-        const modelName = curve.model === 'poly2' ? 'la curva polinómica' : 'la recta';
-        src = oneRm != null ? `1RM estimado con ${modelName} del Pre-test y V1RM = ${prm?.v1rm_ms} m/s` : null;
+        src = oneRm != null ? `1RM estimado con la curva polinómica del Pre-test y V1RM = ${prm?.v1rm_ms} m/s` : null;
       }
       return { ...a, one_rm_pre_kg: oneRm, one_rm_source: src };
     });
