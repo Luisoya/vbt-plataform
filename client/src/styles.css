@@ -176,3 +176,17 @@ tr.detail-row > td { background: #fafbfc; padding: 12px 14px 16px; }
 .filter legend { font-size: 12px; font-weight: 600; color: var(--muted); padding: 0 4px; }
 .check-inline { display: flex; gap: 6px; align-items: center; font-size: 12.5px; }
 .detail-sticky { position: sticky; left: 14px; }
+
+/* ---------- CMJ: cambio significativo y fechas ---------- */
+tr.cmj-yellow > td { background: #fff6d6; }
+tr.cmj-yellow > td:first-child { box-shadow: inset 3px 0 0 #d4a106; }
+tr.cmj-green > td { background: #e3f5ec; }
+tr.cmj-green > td:first-child { box-shadow: inset 3px 0 0 var(--pos); }
+.cmj-legend { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+.chip { font-size: 11.5px; padding: 3px 9px; border-radius: 99px; background: #eceef2; color: var(--muted); }
+.chip-yellow { background: #fff6d6; color: #7a5410; }
+.chip-green { background: #e3f5ec; color: #0d6b41; }
+input.date-input { font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); }
+
+/* ---------- Análisis científico: opciones de la evolución ---------- */
+.trend-options { display: flex; gap: 14px; flex-wrap: wrap; margin-bottom: 12px; }

@@ -2,13 +2,14 @@ import { useCallback, useEffect, useState, type Dispatch, type SetStateAction } 
 import { Link, Navigate, useNavigate, useParams } from 'react-router-dom';
 import { api, ApiError, type AthleteDTO, type CycleDTO, type PersonDTO, type Source, type StatusEntryDTO } from '../api.ts';
 import { Loading, NotFound, Shell, cycleCrumbs, type Crumb } from '../App.tsx';
-import { exerciseFromSlug, type ExerciseConfig, type TestKey } from '../../../shared/exercises.ts';
+import { exerciseFromSlug, exerciseTag, type ExerciseConfig, type TestKey } from '../../../shared/exercises.ts';
 import { numToInput } from '../format.ts';
 import { TestTab } from '../components/TestTab.tsx';
 import { TrackingTab } from '../components/TrackingTab.tsx';
 import { StatusTab } from '../components/StatusTab.tsx';
 import { ImportDialog } from '../components/ImportDialog.tsx';
 import { clearSessionDetailCache } from '../components/SessionDetail.tsx';
+import { CMJ_TABS, CmjAthleteView } from '../components/CmjAthleteView.tsx';
 
 /* ---------- Estado editable de un deportista (texto tal como se escribe) ---------- */
 export interface PointRow { id: number; load: string; vel: string }
@@ -60,7 +61,10 @@ export function ExercisePage() {
   const cycleId = Number(params.cycleId);
   const ex = exerciseFromSlug(params.exercise);
   const athleteId = params.athleteId ? Number(params.athleteId) : null;
-  const tab = TABS.find((t) => t.slug === params.tab);
+  // Pestañas según el tipo de ejercicio: VBT (tests, seguimiento, estado) o CMJ (registro habitual, historial, fatiga).
+  const tabs: readonly { slug: string; label: string }[] = ex?.kind === 'jump' ? CMJ_TABS : TABS;
+  const firstTab = tabs[0].slug;
+  const tab = tabs.find((t) => t.slug === params.tab);
 
   const [cycle, setCycle] = useState<CycleDTO | null | undefined>(undefined);
   const [athletes, setAthletes] = useState<{ id: number; name: string }[] | undefined>(undefined);
@@ -95,9 +99,9 @@ export function ExercisePage() {
   const current = athletes.find((a) => a.id === athleteId);
 
   // Sin deportista seleccionado: se abre el primero.
-  if (athleteId == null && athletes.length > 0) return <Navigate replace to={`${base}/${athletes[0].id}/pre-test`} />;
+  if (athleteId == null && athletes.length > 0) return <Navigate replace to={`${base}/${athletes[0].id}/${firstTab}`} />;
   if (athleteId != null && !current) return <NotFound message="Deportista no encontrado en este ciclo y ejercicio." />;
-  if (current && !tab) return <Navigate replace to={`${base}/${current.id}/pre-test`} />;
+  if (current && !tab) return <Navigate replace to={`${base}/${current.id}/${firstTab}`} />;
 
   async function addAthlete() {
     const name = newName.trim();
@@ -125,7 +129,7 @@ export function ExercisePage() {
       }
       setNewName('');
       await loadList();
-      navigate(`${base}/${a.id}/pre-test`);
+      navigate(`${base}/${a.id}/${firstTab}`);
     } catch (e) {
       window.alert(`No se pudo añadir el deportista: ${(e as Error).message}`);
     } finally {
@@ -134,23 +138,31 @@ export function ExercisePage() {
   }
 
   async function deleteAthlete(id: number, name: string) {
-    if (!window.confirm(`¿Eliminar a «${name}» y todos sus datos (pre-test, post-test y seguimiento) de ${ex!.name}? Esta acción no se puede deshacer.`)) return;
+    if (!window.confirm(`¿Eliminar a «${name}» y todos sus datos (${ex!.kind === 'jump' ? 'registros CMJ habituales y pruebas de fatiga' : 'pre-test, post-test y seguimiento'}) de ${ex!.name}? Esta acción no se puede deshacer.`)) return;
     await api.deleteAthlete(id);
     await loadList();
     navigate(base, { replace: true });
   }
 
   const crumbs: Crumb[] = [...cycleCrumbs(cycle, true), { label: ex.name, to: base }];
-  if (current && tab) crumbs.push({ label: current.name, to: `${base}/${current.id}/pre-test` }, { label: tab.label });
+  if (current && tab) crumbs.push({ label: current.name, to: `${base}/${current.id}/${firstTab}` }, { label: tab.label });
 
   return (
     <Shell crumbs={crumbs}>
       <h2>
         {ex.name}{' '}
-        <span className="badge" style={{ verticalAlign: 'middle' }}>{ex.velocityVariable}</span>
+        <span className="badge" style={{ verticalAlign: 'middle' }}>{exerciseTag(ex)}</span>
       </h2>
       <p className="sub">
-        {cycle.name} · Velocidad utilizada en este ejercicio: <b>{ex.velocityName}</b>
+        {ex.kind === 'vbt' ? (
+          <>
+            {cycle.name} · Velocidad utilizada en este ejercicio: <b>{ex.velocityName}</b>
+          </>
+        ) : (
+          <>
+            {cycle.name} · Variable registrada: <b>{ex.measureName}</b>
+          </>
+        )}
       </p>
 
       <div className="tabs" role="tablist" aria-label="Deportistas">
@@ -160,7 +172,7 @@ export function ExercisePage() {
             role="tab"
             aria-selected={a.id === athleteId}
             className={`tab ${a.id === athleteId ? 'active' : ''}`}
-            to={`${base}/${a.id}/${tab?.slug ?? 'pre-test'}`}
+            to={`${base}/${a.id}/${tab?.slug ?? firstTab}`}
           >
             {a.name}
           </Link>
@@ -191,13 +203,21 @@ export function ExercisePage() {
         </form>
       </div>
 
-      {current && tab ? (
+      {current && tab && ex.kind === 'jump' ? (
+        <CmjAthleteView
+          key={current.id}
+          athleteId={current.id}
+          tabSlug={tab.slug as (typeof CMJ_TABS)[number]['slug']}
+          base={`${base}/${current.id}`}
+          onDelete={() => deleteAthlete(current.id, current.name)}
+        />
+      ) : current && tab && ex.kind === 'vbt' ? (
         <AthleteView
           key={`${current.id}-${reloadKey}`}
           cycleId={cycle.id}
           ex={ex}
           athleteId={current.id}
-          tabSlug={tab.slug}
+          tabSlug={tab.slug as (typeof TABS)[number]['slug']}
           base={`${base}/${current.id}`}
           onDelete={() => deleteAthlete(current.id, current.name)}
           onImported={() => {

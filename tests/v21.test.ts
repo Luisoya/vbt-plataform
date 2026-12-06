@@ -21,8 +21,8 @@ import { seriesVelocityLoss } from '../shared/calc.ts';
 import { intensityTable } from '../shared/intensityTable.ts';
 import { loadVelocityCurve } from '../shared/curve.ts';
 import { strFromU8, unzipSync } from 'fflate';
-import { describe as describeStats, linearRegression } from '../shared/stats.ts';
-import { buildObservations, selectPairs, type AnalysisData } from '../shared/analysis.ts';
+import { describe as describeStats, groupTrend, linearRegression } from '../shared/stats.ts';
+import { buildObservations, selectPairs, VARIABLES, type AnalysisData } from '../shared/analysis.ts';
 
 const FIXTURE = new Uint8Array(fs.readFileSync(path.join(import.meta.dirname, 'fixtures', 'Luis_de_Oya.zip')));
 
@@ -307,83 +307,145 @@ describe('estadística descriptiva y regresión', () => {
   });
 });
 
-describe('módulo científico: observaciones, filtros y descartes', () => {
+describe('módulo científico: niveles Sesión / Todas las series / Serie 1-3', () => {
   const athlete = (id: number, person: number, cycle: number, oneRm: number | null) => ({
     athlete_id: id, person_id: person, person_name: `P${person}`, cycle_id: cycle, cycle_name: `C${cycle}`, season_id: 1, season_name: 'T',
     one_rm_pre_kg: oneRm, one_rm_source: null,
   });
+  const ser = (series_id: number, athlete_id: number, session_key: string, kind: 'pre' | 'post' | 'training', dt: string, load: number, role: string, rep_count: number) => ({
+    series_id, athlete_id, session_key, session_kind: kind, series_datetime: dt, series_order: null, load_kg: load, rep_count, role, file_name: `${series_id}`,
+  });
+  let rid = 0;
+  const reps = (series_id: number, load: number, vs: (number | null)[]) => vs.map((v, i) => ({ rep_id: ++rid, series_id, rep_number: i + 1, load_kg: load, velocity_ms: v }));
   const data: AnalysisData = {
     exercise: 'squat',
     velocity_type: 'VMP',
     athletes: [athlete(1, 1, 1, 100), athlete(2, 2, 1, null)],
     series: [
-      { series_id: 10, athlete_id: 1, session_key: 'A', session_kind: 'training', series_datetime: '2026-10-01T10:00:00', series_order: 1, load_kg: 60, rep_count: 3, role: 'main-first', file_name: 'a' },
-      { series_id: 11, athlete_id: 2, session_key: 'B', session_kind: 'pre', series_datetime: '2026-10-05T10:00:00', series_order: 1, load_kg: 40, rep_count: 2, role: 'curve', file_name: 'b' },
+      // Sesión A (01/10): aproximación + 3 series efectivas.
+      ser(10, 1, 'A', 'training', '2026-10-01T10:00:00', 40, 'other', 2),
+      ser(11, 1, 'A', 'training', '2026-10-01T10:05:00', 60, 'main-first', 3),
+      ser(12, 1, 'A', 'training', '2026-10-01T10:10:00', 60, 'main', 2),
+      ser(13, 1, 'A', 'training', '2026-10-01T10:15:00', 60, 'main', 1),
+      // Sesión C (30/09): importada sin serie principal (no figura en el seguimiento).
+      ser(20, 1, 'C', 'training', '2026-09-30T10:00:00', 50, 'other', 2),
+      // Pre-test de otro deportista: no entra en ningún nivel.
+      ser(30, 2, 'B', 'pre', '2026-10-05T10:00:00', 40, 'curve', 2),
     ],
     reps: [
-      { rep_id: 1, series_id: 10, rep_number: 1, load_kg: 60, velocity_ms: 0.9, power_w: 500 },
-      { rep_id: 2, series_id: 10, rep_number: 2, load_kg: 60, velocity_ms: 1.0, power_w: 520 },
-      { rep_id: 3, series_id: 10, rep_number: 3, load_kg: 60, velocity_ms: 0.8, power_w: null },
-      { rep_id: 4, series_id: 11, rep_number: 1, load_kg: 40, velocity_ms: 1.2, power_w: 400 },
-      { rep_id: 5, series_id: 11, rep_number: 2, load_kg: 40, velocity_ms: null, power_w: 390 },
+      ...reps(10, 40, [1.2, 1.1]),
+      ...reps(11, 60, [0.9, 1.0, 0.8]),
+      ...reps(12, 60, [0.85, 0.8]),
+      ...reps(13, 60, [0.8]),
+      ...reps(20, 50, [1.0, null]),
+      ...reps(30, 40, [1.3, 1.2]),
     ],
     sessions: [
       { session_id: 1, athlete_id: 1, label_or_date: '01/10/2026', session_datetime: '2026-10-01T10:00:00', load_kg: 60, v1_ms: 1.0, v2_ms: 0.8, source: 'tforce', session_key: 'A' },
       { session_id: 2, athlete_id: 2, label_or_date: 'Sesión 1', session_datetime: null, load_kg: 50, v1_ms: 1.1, v2_ms: null, source: 'manual', session_key: null },
     ],
+    cmj_sessions: [],
+    cmj_fatigue: [],
   };
   const labels = {};
-  const all = { seasonIds: null, cycleIds: null, personIds: null, kinds: null, from: null, to: null };
+  const all = { seasonIds: null, cycleIds: null, personIds: null, from: null, to: null };
+  const byId = (level: Parameters<typeof buildObservations>[1]) => Object.fromEntries(buildObservations(data, level).map((o) => [o.id.split(':')[1], o.values]));
 
-  it('repeticiones: pérdida respecto a la más rápida de SU serie, %1RM y potencia ausentes con motivo', () => {
-    const obs = buildObservations(data, 'rep');
-    expect(obs).toHaveLength(5);
-    const vl = obs.filter((o) => o.id.startsWith('r') && o.athlete.athlete_id === 1).map((o) => o.values.vl_rep);
-    expect((vl as number[]).map((x) => Number(x.toFixed(6)))).toEqual([10, 0, 20]);
-    expect(obs[0].values.pct1rm).toBe(60);
-    expect(obs[3].values.pct1rm).toEqual({ missing: expect.stringMatching(/1RM/) });
-    const ds = selectPairs(obs, 'load', 'velocity', all, labels);
-    expect(ds.obs).toHaveLength(4);
-    expect(ds.discarded).toEqual([{ reason: expect.stringMatching(/VMP no válida/), count: 1 }]);
-    const p = selectPairs(obs, 'velocity', 'power', all, labels);
-    expect(p.obs).toHaveLength(3);
+  it('solo sesiones de entrenamiento; Nº de sesión cronológico por deportista; sin fecha → sin número', () => {
+    const obs = buildObservations(data, 'session');
+    expect(obs).toHaveLength(3); // A, C y la manual; el Pre-test B no aparece
+    const v = byId('session');
+    expect(v.key20.session_number).toBe(1); // C (30/09) antes que A (01/10)
+    expect(v.ses1.session_number).toBe(2);
+    expect(v.ses2.session_number).toEqual({ missing: expect.stringMatching(/sin fecha/) });
+    expect(VARIABLES.some((x) => x.key === 'power')).toBe(false);
   });
 
-  it('series y sesiones: variables de su nivel, sin agregaciones implícitas', () => {
-    const s = buildObservations(data, 'series');
-    expect(s[0].values.series_velocity).toBe(1.0);
-    expect(s[0].values.vl_series).toBeCloseTo(20, 10);
-    expect(s[0].values.vl_per_rep).toBeCloseTo(10, 10);
-    expect(s[0].values.rep_count).toBe(3);
-    const ses = buildObservations(data, 'session');
-    expect(ses[0].values).toMatchObject({ load: 60, v1: 1, v2: 0.8, n_series: 1, n_reps: 3 });
-    expect(ses[0].values.vl_session).toBeCloseTo(20, 10);
-    expect(ses[1].values.n_series).toEqual({ missing: expect.stringMatching(/manual/) });
-    expect(ses[1].date).toBeNull();
+  it('Sesión: aproximaciones + series efectivas (velocidad media e intensidad media de todas las repeticiones)', () => {
+    const v = byId('session').ses1;
+    expect(v.mean_velocity).toBeCloseTo((1.2 + 1.1 + 0.9 + 1.0 + 0.8 + 0.85 + 0.8 + 0.8) / 8, 12);
+    expect(v.mean_intensity).toBeCloseTo((40 * 2 + 60 * 6) / 8, 12); // %RM = 100·carga/1RM (1RM = 100)
+    expect(v).toMatchObject({ n_reps: 8, n_series: 4, load: 60, pct1rm: 60, v1: 1, v2: 0.8 });
+    expect(v.vl_session).toBeCloseTo(20, 10);
+    // Sesión C: una repetición sin velocidad válida no entra en la media.
+    expect(byId('session').key20.mean_velocity).toBe(1.0);
   });
 
-  it('filtros: deportista, tipo de sesión y fechas (sin fecha → descartada con motivo)', () => {
-    const obs = buildObservations(data, 'rep');
-    expect(selectPairs(obs, 'load', 'velocity', { ...all, personIds: [1] }, labels).obs).toHaveLength(3);
-    expect(selectPairs(obs, 'load', 'velocity', { ...all, kinds: ['pre'] }, labels).obs).toHaveLength(1);
-    expect(selectPairs(obs, 'load', 'velocity', { ...all, from: '2026-10-02' }, labels).obs).toHaveLength(1);
-    const ses = buildObservations(data, 'session');
-    const f = selectPairs(ses, 'load', 'v1', { ...all, from: '2026-01-01' }, labels);
+  it('Todas las series: solo las 3 series efectivas', () => {
+    const v = byId('all_series').ses1;
+    expect(v.mean_velocity).toBeCloseTo((0.9 + 1.0 + 0.8 + 0.85 + 0.8 + 0.8) / 6, 12);
+    expect(v.mean_intensity).toBeCloseTo(60, 12);
+    expect(v.n_reps).toBe(6);
+    expect(byId('all_series').key20.mean_velocity).toEqual({ missing: expect.stringMatching(/series efectivas/) });
+  });
+
+  it('Serie 1 / 2 / 3: cada serie efectiva por orden cronológico', () => {
+    expect(byId('series1').ses1.mean_velocity).toBeCloseTo(0.9, 12);
+    const s2 = byId('series2').ses1;
+    expect(s2.mean_velocity).toBeCloseTo(0.825, 12);
+    expect(s2.series_velocity).toBe(0.85);
+    expect(s2.vl_series).toBeCloseTo(((0.85 - 0.8) / 0.85) * 100, 10);
+    expect(byId('series3').ses1).toMatchObject({ mean_velocity: 0.8, n_reps: 1, load: 60 });
+    expect(byId('series3').ses2.mean_velocity).toEqual({ missing: expect.stringMatching(/manual/) });
+  });
+
+  it('sin 1RM del Pre-test → intensidad media ausente con motivo (nunca 0)', () => {
+    const d2: AnalysisData = { ...data, athletes: [athlete(1, 1, 1, null), athlete(2, 2, 1, null)] };
+    const v = Object.fromEntries(buildObservations(d2, 'all_series').map((o) => [o.id.split(':')[1], o.values]));
+    expect(v.ses1.mean_intensity).toEqual({ missing: expect.stringMatching(/1RM/) });
+  });
+
+  it('filtros: deportista y fechas (sin fecha → descartada con motivo)', () => {
+    const obs = buildObservations(data, 'session');
+    expect(selectPairs(obs, 'session_number', 'mean_velocity', { ...all, personIds: [1] }, labels).obs).toHaveLength(2);
+    const f = selectPairs(obs, 'load', 'v1', { ...all, from: '2026-10-01' }, labels);
     expect(f.obs).toHaveLength(1);
     expect(f.discarded[0].reason).toMatch(/sin fecha/);
   });
 
-  it('API: datos de análisis de un único ejercicio con el contexto del deportista y el 1RM del Pre-test', async () => {
+  it('media grupal y banda ±1 DE por Nº de sesión (ejemplo del documento: 38, 40, 42 → 40)', () => {
+    const t = groupTrend([
+      { subject: 1, x: 1, y: 38 },
+      { subject: 2, x: 1, y: 40 },
+      { subject: 3, x: 1, y: 42 },
+      { subject: 1, x: 2, y: 40 },
+      { subject: 1, x: 2, y: 44 }, // mismo sujeto y X → se promedia (42) antes de la media grupal
+      { subject: 2, x: 2, y: 40 },
+      { subject: 3, x: 3, y: 50 },
+    ]);
+    expect(t.group[0]).toMatchObject({ x: 1, n: 3, mean: 40, sd: 2, lower: 38, upper: 42 });
+    expect(t.group[1]).toMatchObject({ x: 2, n: 2, mean: 41 });
+    expect(t.group[2]).toMatchObject({ x: 3, n: 1, mean: 50, sd: null, lower: null, upper: null });
+    expect(t.subjects.get(1)).toEqual([{ x: 1, y: 38, n: 1 }, { x: 2, y: 42, n: 2 }]);
+  });
+
+  it('API: datos reales de un único ejercicio (sin potencia) y niveles con el ZIP real', async () => {
     const a = await addAthlete(1, 'squat', 'Luis');
     await importFixture(a.id);
     await addAthlete(1, 'bench', 'Otro');
-    const r = (await request(app).get('/api/analysis/data?exercise=squat').expect(200)).body;
+    const r = (await request(app).get('/api/analysis/data?exercise=squat').expect(200)).body as AnalysisData;
     expect(r.velocity_type).toBe('VMP');
     expect(r.athletes).toHaveLength(1);
-    expect(r.athletes[0].one_rm_pre_kg).toBeGreaterThan(100); // recta del test 07/10 con V1RM 0,32
+    expect(r.athletes[0].one_rm_pre_kg).toBeGreaterThan(100);
     expect(r.series).toHaveLength(47);
     expect(r.reps).toHaveLength(count('tforce_reps'));
+    expect(Object.keys(r.reps[0])).not.toContain('power_w');
     expect(r.sessions).toHaveLength(5);
+    expect(r.cmj_sessions).toEqual([]);
+    const ses = buildObservations(r, 'session');
+    expect(ses.map((o) => o.values.session_number).sort()).toEqual([1, 2, 3, 4, 5]); // el Pre-test no cuenta
+    // Todas las series = las 3 series efectivas de cada sesión: VMP media de sus repeticiones, calculada aparte con SQL.
+    const first = ses.find((o) => o.values.session_number === 1)!;
+    const expected = db
+      .prepare(
+        `SELECT AVG(r.vmp_ms) AS v FROM tforce_reps r JOIN tforce_series t ON t.id = r.series_id
+          WHERE t.session_kind = 'training' AND t.role IN ('main-first', 'main')
+            AND t.session_key = (SELECT session_key FROM tforce_series WHERE session_kind = 'training' ORDER BY series_datetime LIMIT 1)`,
+      )
+      .get() as { v: number };
+    const allS = buildObservations(r, 'all_series').find((o) => o.values.session_number === 1)!;
+    expect(allS.values.mean_velocity).toBeCloseTo(expected.v, 12);
+    expect(first.values.n_series).toBeGreaterThan(3);
     expect((await request(app).get('/api/analysis/data?exercise=bench').expect(200)).body.reps).toHaveLength(0);
     await request(app).get('/api/analysis/data?exercise=foo').expect(400);
   });

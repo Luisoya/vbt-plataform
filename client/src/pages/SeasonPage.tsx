@@ -42,7 +42,7 @@ export function SeasonPage() {
 ` +
         `· ${s.cycles} ciclo(s) de entrenamiento
 ` +
-        `· ${s.athletes} deportista(s) en sus ciclos (en los 3 ejercicios)
+        `· ${s.athletes} deportista(s) en sus ciclos (en todos los ejercicios)
 ` +
         `· ${r.test_points} par(es) carga-velocidad de Pre-test y Post-test
 ` +
@@ -51,6 +51,8 @@ export function SeasonPage() {
         `· ${r.status_entries} registro(s) del estado del deportista
 ` +
         `· ${r.imported_series} serie(s) importada(s) de T-Force
+` +
+        `· ${r.cmj_sessions} registro(s) CMJ habitual y ${r.cmj_fatigue_tests} prueba(s) CMJ-fatiga
 
 ` +
         `Las demás temporadas no se modifican. Esta acción no se puede deshacer.`;

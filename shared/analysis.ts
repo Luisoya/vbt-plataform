@@ -1,26 +1,35 @@
 /**
- * ANÁLISIS CIENTÍFICO (v2.1): construcción de observaciones a partir de los datos reales almacenados.
+ * ANÁLISIS CIENTÍFICO: construcción de observaciones a partir de los datos reales almacenados.
  *
- * Un análisis = un ejercicio (nunca se mezclan ejercicios) + un NIVEL de observación + variable X + variable Y + filtros.
- * Niveles (no hay agregaciones implícitas entre niveles):
- *  - Repetición: cada repetición importada de T-Force.
- *  - Serie:      cada serie importada de T-Force con repeticiones individuales.
- *  - Sesión:     cada fila del seguimiento (importada o manual).
- * Solo se ofrecen variables que existen en ese nivel. Un valor que no existe o no se puede calcular es «ausente»
- * (nunca 0) y la observación se descarta con su motivo. No se eliminan valores extremos ni se modifican datos.
- * La velocidad es SIEMPRE la del ejercicio (VMP en sentadilla y banca, VMAX en remo).
+ * Un análisis = un ejercicio (nunca se mezclan ejercicios) + un NIVEL de observación + variables + filtros.
+ * Solo se analizan sesiones de ENTRENAMIENTO: el Pre-test y el Post-test no entran en ningún nivel.
+ *
+ * Niveles VBT (una observación por sesión de entrenamiento y deportista):
+ *  - Sesión:           todas las series de la sesión (aproximaciones + series efectivas).
+ *  - Todas las series: solo las series efectivas (las tres series principales: rol «main-first»/«main»).
+ *  - Serie 1 / 2 / 3:  la 1.ª, 2.ª o 3.ª serie efectiva en orden cronológico.
+ * Niveles CMJ:
+ *  - Registro habitual: una observación por sesión (3 o 5 saltos).
+ *  - Registro fatiga:   una observación por instante temporal de cada prueba (1 salto por tiempo).
+ *
+ * Un valor que no existe o no se puede calcular es «ausente» (nunca 0) y la observación se descarta con su motivo.
+ * No se eliminan valores extremos ni se modifican datos. La velocidad es SIEMPRE la del ejercicio (VMP en sentadilla
+ * y banca, VMAX en remo).
  *
  * Definiciones:
- *  - %1RM = 100 · carga / 1RM del Pre-test del mismo ciclo y ejercicio (estimado con la curva polinómica en sentadilla y banca,
- *    medido en el remo). Ausente si ese 1RM no existe.
- *  - Pérdida de velocidad de la repetición (%) = (Vmáx de su serie − V) / Vmáx de su serie · 100.
- *  - Velocidad de la serie = la de su repetición más rápida.
- *  - Pérdida de velocidad de la serie (%) = la de su última repetición (= (V1 − V2)/V1 del seguimiento).
- *  - Pérdida de velocidad por repetición (%/rep) = pérdida de la serie / (nº de repeticiones − 1).
- *  - Sesión: V1, V2, pérdida (%) = (V1 − V2)/V1 · 100 e índice de esfuerzo = V1 · pérdida, como en el seguimiento.
- *    Nº de series = archivos T-Force importados de esa sesión (incluye aproximaciones); nº de repeticiones = su suma.
+ *  - Velocidad media (m/s) = Σ velocidades de las repeticiones del nivel / nº de esas repeticiones (repeticiones con
+ *    velocidad válida). Solo se calcula aquí (no se guarda).
+ *  - Intensidad media (%RM) = Σ %RM de cada repetición / nº de repeticiones, con %RM = 100 · carga / 1RM del Pre-test
+ *    del mismo ciclo y ejercicio (curva polinómica individual en sentadilla y banca; 1RM medido en el remo).
+ *  - Nº de sesión = orden cronológico de las sesiones de entrenamiento del deportista dentro de su ciclo (empieza en 1).
+ *    En CMJ se numeran por separado los registros habituales y las pruebas de fatiga.
+ *  - Pérdida de velocidad de la serie (%) = la de su última repetición respecto a la más rápida (shared/calc.ts).
+ *  - Sesión: V1, V2, pérdida (V1 − V2)/V1 e índice de esfuerzo, como en el seguimiento.
+ *  - CMJ: shared/cmj.ts (altura media válida, máxima, CV intrasujeto, diferencia con la media histórica, recuperación).
  */
 import { effortIndex, seriesVelocityLoss, velocityLossPercent } from './calc.ts';
+import { cmjHistory, cmjSessionStats, fatigueReference, recoveryPercent, CMJ_MIN_HISTORY, type CmjHistoryRow } from './cmj.ts';
+import type { ExerciseKey, ExerciseKind } from './exercises.ts';
 
 export type Source = 'manual' | 'tforce' | 'transfer';
 
@@ -30,7 +39,6 @@ export interface AnalysisRepRow {
   rep_number: number;
   load_kg: number;
   velocity_ms: number | null;
-  power_w: number | null;
 }
 export interface AnalysisSeriesRow {
   series_id: number;
@@ -66,17 +74,49 @@ export interface AnalysisAthleteRow {
   one_rm_pre_kg: number | null;
   one_rm_source: string | null;
 }
+export interface AnalysisCmjSessionRow {
+  session_id: number;
+  athlete_id: number;
+  session_date: string;
+  position: number;
+  /** Alturas de los saltos 1–5 (cm); null = salto no registrado. */
+  heights: (number | null)[];
+}
+export interface AnalysisCmjFatigueRow {
+  test_id: number;
+  athlete_id: number;
+  test_date: string;
+  position: number;
+  points: { time_s: number | null; height_cm: number | null }[];
+}
 export interface AnalysisData {
-  exercise: 'squat' | 'bench' | 'row';
-  velocity_type: 'VMP' | 'VMAX';
+  exercise: ExerciseKey;
+  /** Variable de velocidad del ejercicio VBT; null en el CMJ. */
+  velocity_type: 'VMP' | 'VMAX' | null;
+  /** Deportistas del ejercicio, en orden de temporada, ciclo y nombre. */
   athletes: AnalysisAthleteRow[];
   series: AnalysisSeriesRow[];
   reps: AnalysisRepRow[];
   sessions: AnalysisSessionRow[];
+  cmj_sessions: AnalysisCmjSessionRow[];
+  cmj_fatigue: AnalysisCmjFatigueRow[];
 }
 
-export type Level = 'rep' | 'series' | 'session';
-export const LEVEL_LABEL: Record<Level, string> = { rep: 'Repetición', series: 'Serie', session: 'Sesión' };
+export type Level = 'session' | 'all_series' | 'series1' | 'series2' | 'series3' | 'cmj_habitual' | 'cmj_fatigue';
+export const LEVEL_LABEL: Record<Level, string> = {
+  session: 'Sesión',
+  all_series: 'Todas las series',
+  series1: 'Serie 1',
+  series2: 'Serie 2',
+  series3: 'Serie 3',
+  cmj_habitual: 'Registro habitual',
+  cmj_fatigue: 'Registro fatiga',
+};
+/** Niveles disponibles según el tipo de ejercicio. */
+export const LEVELS_BY_KIND: Record<ExerciseKind, Level[]> = {
+  vbt: ['session', 'all_series', 'series1', 'series2', 'series3'],
+  jump: ['cmj_habitual', 'cmj_fatigue'],
+};
 
 /** Valor de una variable: número, o ausente con el motivo. */
 export type Val = number | { missing: string };
@@ -84,9 +124,8 @@ export type Val = number | { missing: string };
 export interface Observation {
   id: string;
   athlete: AnalysisAthleteRow;
-  /** Fecha local «AAAA-MM-DD» si se conoce. */
+  /** Fecha local «AAAA-MM-DD» si se conoce (para el filtro de fechas). */
   date: string | null;
-  kind: 'pre' | 'post' | 'training';
   /** Descripción de la procedencia para el tooltip. */
   origin: string;
   values: Record<string, Val>;
@@ -100,34 +139,54 @@ export interface VariableDef {
   levels: Level[];
   /** Variable de fecha (días desde 1970-01-01): se formatea como fecha. */
   isDate?: boolean;
-  /** Variable secundaria (potencia). */
-  secondary?: boolean;
+  /**
+   * Eje en el que se ofrece: 'x' = solo como variable X (Nº de sesión, fecha, tiempo; son también las que agrupan la
+   * media grupal), 'y' = solo como variable Y. Sin indicar = en ambos ejes.
+   */
+  axis?: 'x' | 'y';
 }
 
-/** Variables disponibles por nivel (orden de prioridad: carga, velocidad, pérdida, volumen, otras). */
+const VBT_LEVELS: Level[] = LEVELS_BY_KIND.vbt;
+const SERIES_K: Level[] = ['series1', 'series2', 'series3'];
+
+/** Variables disponibles por nivel (orden de prioridad). La potencia se sigue guardando, pero no se analiza. */
 export const VARIABLES: VariableDef[] = [
-  { key: 'load', label: 'Carga externa', unit: 'kg', levels: ['rep', 'series', 'session'] },
-  { key: 'pct1rm', label: 'Carga relativa (%1RM)', unit: '%', levels: ['rep', 'series', 'session'] },
-  { key: 'velocity', label: '{vt} de la repetición', unit: 'm/s', levels: ['rep'] },
-  { key: 'series_velocity', label: '{vt} de la serie (repetición más rápida)', unit: 'm/s', levels: ['series'] },
+  { key: 'session_number', label: 'Nº de sesión', unit: '', levels: [...VBT_LEVELS, 'cmj_habitual', 'cmj_fatigue'], axis: 'x' },
+  { key: 'time_s', label: 'Tiempo', unit: 's', levels: ['cmj_fatigue'], axis: 'x' },
+  { key: 'date', label: 'Fecha', unit: '', levels: ['cmj_habitual', 'cmj_fatigue'], isDate: true, axis: 'x' },
+  { key: 'mean_velocity', label: 'Velocidad media · {vt}', unit: 'm/s', levels: VBT_LEVELS },
+  { key: 'mean_intensity', label: 'Intensidad media', unit: '%RM', levels: VBT_LEVELS },
+  { key: 'load', label: 'Carga de las series efectivas', unit: 'kg', levels: VBT_LEVELS },
+  { key: 'pct1rm', label: 'Carga relativa de las series efectivas', unit: '%1RM', levels: VBT_LEVELS },
+  { key: 'series_velocity', label: '{vt} de la serie (repetición más rápida)', unit: 'm/s', levels: SERIES_K },
   { key: 'v1', label: 'V1 · {vt} rep. más rápida de la serie principal', unit: 'm/s', levels: ['session'] },
   { key: 'v2', label: 'V2 · {vt} última rep. de la serie principal', unit: 'm/s', levels: ['session'] },
-  { key: 'vl_rep', label: 'Pérdida de velocidad de la repetición', unit: '%', levels: ['rep'] },
-  { key: 'vl_series', label: 'Pérdida de velocidad de la serie', unit: '%', levels: ['series'] },
-  { key: 'vl_per_rep', label: 'Pérdida de velocidad por repetición', unit: '%/rep', levels: ['series'] },
+  { key: 'vl_series', label: 'Pérdida de velocidad de la serie', unit: '%', levels: SERIES_K },
+  { key: 'vl_per_rep', label: 'Pérdida de velocidad por repetición', unit: '%/rep', levels: SERIES_K },
   { key: 'vl_session', label: 'Pérdida de velocidad (V1 − V2)/V1', unit: '%', levels: ['session'] },
   { key: 'effort_index', label: 'Índice de esfuerzo', unit: '', levels: ['session'] },
-  { key: 'rep_number', label: 'Nº de repetición', unit: '', levels: ['rep'] },
-  { key: 'rep_count', label: 'Nº de repeticiones de la serie', unit: '', levels: ['series'] },
-  { key: 'series_order', label: 'Orden de la serie en la sesión', unit: '', levels: ['series'] },
+  { key: 'n_reps', label: 'Nº de repeticiones', unit: '', levels: VBT_LEVELS },
   { key: 'n_series', label: 'Nº de series de la sesión', unit: '', levels: ['session'] },
-  { key: 'n_reps', label: 'Nº total de repeticiones de la sesión', unit: '', levels: ['session'] },
-  { key: 'power', label: 'Potencia media propulsiva', unit: 'W', levels: ['rep'], secondary: true },
-  { key: 'date', label: 'Fecha', unit: '', levels: ['rep', 'series', 'session'], isDate: true },
+  { key: 'valid_mean', label: 'Altura media válida', unit: 'cm', levels: ['cmj_habitual'], axis: 'y' },
+  { key: 'max_height', label: 'Altura máxima', unit: 'cm', levels: ['cmj_habitual'], axis: 'y' },
+  { key: 'cv_intra', label: 'CV intrasujeto', unit: '%', levels: ['cmj_habitual'], axis: 'y' },
+  { key: 'diff_hist', label: 'Diferencia respecto a la media histórica', unit: '%', levels: ['cmj_habitual'], axis: 'y' },
+  { key: 'height', label: 'Altura', unit: 'cm', levels: ['cmj_fatigue'], axis: 'y' },
+  { key: 'recovery', label: 'Recuperación', unit: '%', levels: ['cmj_fatigue'], axis: 'y' },
 ];
 
-export function variableLabel(v: VariableDef, vt: string) {
-  return v.label.replace('{vt}', vt) + (v.unit ? ` (${v.unit})` : '');
+export function variableLabel(v: VariableDef, vt: string | null) {
+  return v.label.replace('{vt}', vt ?? '') + (v.unit ? ` (${v.unit})` : '');
+}
+
+/** Variables de un nivel para un eje. */
+export function variablesFor(level: Level, axis: 'x' | 'y'): VariableDef[] {
+  return VARIABLES.filter((v) => v.levels.includes(level) && v.axis !== (axis === 'x' ? 'y' : 'x'));
+}
+
+/** Variables que agrupan la media grupal (eje X de la evolución): Nº de sesión, tiempo, fecha. */
+export function groupingVariables(level: Level): VariableDef[] {
+  return VARIABLES.filter((v) => v.levels.includes(level) && v.axis === 'x');
 }
 
 const pos = (x: number | null | undefined): x is number => typeof x === 'number' && Number.isFinite(x) && x > 0;
@@ -142,6 +201,7 @@ export function dayToDate(day: number): string {
   const d = new Date(day * 86400000);
   return `${String(d.getUTCDate()).padStart(2, '0')}/${String(d.getUTCMonth() + 1).padStart(2, '0')}/${d.getUTCFullYear()}`;
 }
+const shortDate = (date: string) => date.split('-').reverse().join('/');
 
 /** Fecha de una sesión manual: session_datetime o etiqueta «dd/mm/aaaa». null si no se puede saber con seguridad. */
 function sessionDate(s: AnalysisSessionRow): string | null {
@@ -162,104 +222,260 @@ function pct1rm(load: number | null | undefined, a: AnalysisAthleteRow): Val {
 
 const dateVal = (date: string | null): Val => (date ? dayNumber(date) : { missing: 'fecha desconocida' });
 
+/* ============================== VBT ============================== */
+
+/** Una sesión de entrenamiento: fila del seguimiento y/o sesión T-Force (series de la misma session_key). */
+interface TrainingUnit {
+  athlete: AnalysisAthleteRow;
+  row: AnalysisSessionRow | null;
+  /** Todas las series de la sesión en orden cronológico; null si es una sesión manual (sin series). */
+  series: AnalysisSeriesRow[] | null;
+  /** Fecha y hora para ordenar (null si no se conoce). */
+  when: string | null;
+  /** Orden de registro (desempate). */
+  order: number;
+  number: number | null;
+}
+
+const isMain = (s: AnalysisSeriesRow) => s.role === 'main-first' || s.role === 'main';
+const byTime = (a: AnalysisSeriesRow, b: AnalysisSeriesRow) => a.series_datetime.localeCompare(b.series_datetime) || a.series_id - b.series_id;
+
+/** Sesiones de entrenamiento de cada deportista, numeradas por orden cronológico dentro de su ciclo. */
+function trainingUnits(data: AnalysisData, ath: Map<number, AnalysisAthleteRow>): TrainingUnit[] {
+  const seriesByKey = new Map<string, AnalysisSeriesRow[]>();
+  for (const s of data.series) {
+    if (s.session_kind !== 'training') continue;
+    const k = `${s.athlete_id}|${s.session_key}`;
+    seriesByKey.set(k, [...(seriesByKey.get(k) ?? []), s]);
+  }
+  for (const list of seriesByKey.values()) list.sort(byTime);
+  const units: TrainingUnit[] = [];
+  const used = new Set<string>();
+  data.sessions.forEach((s, i) => {
+    const a = ath.get(s.athlete_id);
+    if (!a) return;
+    const k = s.source === 'tforce' && s.session_key ? `${s.athlete_id}|${s.session_key}` : null;
+    const series = k ? seriesByKey.get(k) ?? [] : null;
+    if (k) used.add(k);
+    const d = sessionDate(s);
+    const when = s.session_datetime ?? series?.[0]?.series_datetime ?? (d ? `${d}T00:00:00` : null);
+    units.push({ athlete: a, row: s, series, when, order: i, number: null });
+  });
+  // Sesiones T-Force de entrenamiento sin fila en el seguimiento (importadas sin serie principal).
+  let extra = data.sessions.length;
+  for (const [k, series] of seriesByKey) {
+    if (used.has(k)) continue;
+    const a = ath.get(series[0].athlete_id);
+    if (!a) continue;
+    units.push({ athlete: a, row: null, series, when: series[0].series_datetime, order: extra++, number: null });
+  }
+  const byAthlete = new Map<number, TrainingUnit[]>();
+  for (const u of units) if (u.when) byAthlete.set(u.athlete.athlete_id, [...(byAthlete.get(u.athlete.athlete_id) ?? []), u]);
+  for (const list of byAthlete.values()) {
+    list.sort((x, y) => (x.when as string).localeCompare(y.when as string) || x.order - y.order);
+    list.forEach((u, i) => (u.number = i + 1));
+  }
+  return units;
+}
+
+function vbtObservation(u: TrainingUnit, level: Level, data: AnalysisData, repsBySeries: Map<number, AnalysisRepRow[]>): Observation {
+  const a = u.athlete;
+  const vt = data.velocity_type ?? '';
+  const date = u.when ? u.when.slice(0, 10) : null;
+  const main = (u.series ?? []).filter(isMain).sort(byTime);
+  const k = level === 'series1' ? 1 : level === 'series2' ? 2 : level === 'series3' ? 3 : 0;
+
+  // Series del nivel (o motivo por el que no existen).
+  let levelSeries: AnalysisSeriesRow[] = [];
+  let noSeries: string | null = null;
+  if (!u.series) noSeries = 'sesión manual: sin series ni repeticiones registradas';
+  else if (level === 'session') levelSeries = u.series;
+  else if (main.length === 0) noSeries = 'sesión sin series efectivas (serie principal) identificadas';
+  else if (level === 'all_series') levelSeries = main;
+  else if (main.length < k) noSeries = `la sesión no tiene serie ${k}`;
+  else levelSeries = [main[k - 1]];
+
+  const repsOf = (s: AnalysisSeriesRow) => repsBySeries.get(s.series_id) ?? [];
+  const reps = levelSeries.flatMap(repsOf);
+  const noReps = levelSeries.some((s) => repsOf(s).length === 0)
+    ? 'alguna serie del nivel no tiene repeticiones individuales (importada antes de la v2.1)'
+    : null;
+
+  let meanVelocity: Val;
+  let meanIntensity: Val;
+  if (noSeries) meanVelocity = meanIntensity = { missing: noSeries };
+  else if (noReps) meanVelocity = meanIntensity = { missing: noReps };
+  else {
+    const vs = reps.map((r) => r.velocity_ms).filter(pos);
+    meanVelocity = vs.length ? vs.reduce((t, v) => t + v, 0) / vs.length : { missing: `sin ${vt} válidas en las repeticiones` };
+    meanIntensity = pos(a.one_rm_pre_kg)
+      ? reps.reduce((t, r) => t + (100 * r.load_kg) / (a.one_rm_pre_kg as number), 0) / reps.length
+      : { missing: '%RM no calculable: el Pre-test de ese ciclo no tiene 1RM' };
+  }
+  const nReps: Val = noSeries ? { missing: noSeries } : levelSeries.reduce((t, s) => t + (repsOf(s).length || s.rep_count), 0);
+
+  // Carga de las series efectivas.
+  let load: Val;
+  if (level === 'session') {
+    if (u.row && pos(u.row.load_kg)) load = u.row.load_kg;
+    else if (main.length) load = main[0].load_kg;
+    else load = { missing: u.row ? 'carga no registrada' : 'sesión sin serie principal' };
+  } else load = noSeries ? { missing: noSeries } : levelSeries[0].load_kg;
+
+  const values: Record<string, Val> = {
+    session_number: u.number ?? { missing: 'sesión sin fecha conocida: no se puede numerar' },
+    mean_velocity: meanVelocity,
+    mean_intensity: meanIntensity,
+    load,
+    pct1rm: typeof load === 'number' ? pct1rm(load, a) : load,
+    n_reps: nReps,
+  };
+  if (level === 'session') {
+    const noRow = 'sesión sin serie principal (no figura en el seguimiento)';
+    const r = u.row;
+    values.v1 = r ? (pos(r.v1_ms) ? r.v1_ms : { missing: 'V1 no registrada' }) : { missing: noRow };
+    values.v2 = r ? (pos(r.v2_ms) ? r.v2_ms : { missing: 'V2 no registrada' }) : { missing: noRow };
+    values.vl_session = r ? num(velocityLossPercent(r.v1_ms, r.v2_ms), 'pérdida no calculable (V1 o V2 ausente o V2 > V1)') : { missing: noRow };
+    values.effort_index = r ? num(effortIndex(r.v1_ms, r.v2_ms), 'índice no calculable (V1 o V2 ausente o V2 > V1)') : { missing: noRow };
+    values.n_series = u.series ? u.series.length : { missing: 'sesión manual: sin series importadas' };
+  } else if (k) {
+    if (noSeries) values.series_velocity = values.vl_series = values.vl_per_rep = { missing: noSeries };
+    else if (noReps) values.series_velocity = values.vl_series = values.vl_per_rep = { missing: noReps };
+    else {
+      const vl = seriesVelocityLoss(reps.map((r) => r.velocity_ms));
+      values.series_velocity = num(vl.best, 'sin velocidades válidas en la serie');
+      values.vl_series = num(vl.seriesLoss, 'pérdida no calculable (velocidad de referencia o de la última repetición no válida)');
+      values.vl_per_rep = num(vl.lossPerRep, 'pérdida por repetición no calculable (se necesitan ≥ 2 repeticiones válidas)');
+    }
+  }
+  const when = date ? shortDate(date) : u.row?.label_or_date || 'sin fecha';
+  return {
+    id: `${level}:${u.row ? `ses${u.row.session_id}` : `key${u.series?.[0]?.series_id}`}`,
+    athlete: a,
+    date,
+    origin: `${a.person_name} · ${a.cycle_name} · sesión ${u.number ?? '?'} (${when})${u.row?.source === 'manual' ? ' · manual' : ''} · ${LEVEL_LABEL[level]}`,
+    values,
+  };
+}
+
+/* ============================== CMJ ============================== */
+
+/** Numeración por deportista (orden por fecha y orden de registro). */
+function numberBy<T extends { athlete_id: number; position: number }>(rows: T[], date: (r: T) => string, id: (r: T) => number): Map<number, number> {
+  const out = new Map<number, number>();
+  const groups = new Map<number, T[]>();
+  for (const r of rows) groups.set(r.athlete_id, [...(groups.get(r.athlete_id) ?? []), r]);
+  for (const list of groups.values()) {
+    list.sort((a, b) => date(a).localeCompare(date(b)) || a.position - b.position || id(a) - id(b));
+    list.forEach((r, i) => out.set(id(r), i + 1));
+  }
+  return out;
+}
+
+/** Historial CMJ de cada persona en cada temporada (orden cronológico; desempate por ciclo y orden de registro). */
+function cmjHistoryById(data: AnalysisData, ath: Map<number, AnalysisAthleteRow>): Map<number, CmjHistoryRow> {
+  const athIndex = new Map(data.athletes.map((a, i) => [a.athlete_id, i]));
+  const groups = new Map<string, AnalysisCmjSessionRow[]>();
+  for (const s of data.cmj_sessions) {
+    const a = ath.get(s.athlete_id);
+    if (!a) continue;
+    const k = `${a.person_id}|${a.season_id}`;
+    groups.set(k, [...(groups.get(k) ?? []), s]);
+  }
+  const out = new Map<number, CmjHistoryRow>();
+  for (const list of groups.values()) {
+    list.sort(
+      (x, y) =>
+        x.session_date.localeCompare(y.session_date) ||
+        (athIndex.get(x.athlete_id) ?? 0) - (athIndex.get(y.athlete_id) ?? 0) ||
+        x.position - y.position ||
+        x.session_id - y.session_id,
+    );
+    for (const r of cmjHistory(list.map((s) => ({ id: s.session_id, heights: s.heights })))) out.set(r.id, r);
+  }
+  return out;
+}
+
 /** Construye todas las observaciones de un nivel (sin filtrar). */
 export function buildObservations(data: AnalysisData, level: Level): Observation[] {
   const ath = new Map(data.athletes.map((a) => [a.athlete_id, a]));
-  const repsBySeries = new Map<number, AnalysisRepRow[]>();
-  for (const r of data.reps) repsBySeries.set(r.series_id, [...(repsBySeries.get(r.series_id) ?? []), r]);
-  for (const list of repsBySeries.values()) list.sort((x, y) => x.rep_number - y.rep_number);
-  const out: Observation[] = [];
 
-  if (level === 'rep' || level === 'series') {
-    for (const s of data.series) {
+  if (level === 'cmj_habitual') {
+    const numbers = numberBy(data.cmj_sessions, (s) => s.session_date, (s) => s.session_id);
+    const hist = cmjHistoryById(data, ath);
+    const out: Observation[] = [];
+    for (const s of data.cmj_sessions) {
       const a = ath.get(s.athlete_id);
       if (!a) continue;
-      const reps = repsBySeries.get(s.series_id) ?? [];
-      const date = s.series_datetime.slice(0, 10);
-      const vl = seriesVelocityLoss(reps.map((r) => r.velocity_ms));
-      const where = `${a.person_name} · ${a.cycle_name} · ${date.split('-').reverse().join('/')} ${s.series_datetime.slice(11, 16)} · serie ${s.series_order ?? '?'} (${s.load_kg} kg)`;
-      if (level === 'series') {
-        const noReps = 'serie sin repeticiones individuales (importada antes de la v2.1)';
-        out.push({
-          id: `s${s.series_id}`,
-          athlete: a,
-          date,
-          kind: s.session_kind,
-          origin: where,
-          values: {
-            load: num(s.load_kg, 'carga no disponible'),
-            pct1rm: pct1rm(s.load_kg, a),
-            series_velocity: reps.length ? num(vl.best, 'sin velocidades válidas en la serie') : { missing: noReps },
-            vl_series: reps.length ? num(vl.seriesLoss, 'pérdida no calculable (velocidad de referencia o de la última repetición no válida)') : { missing: noReps },
-            vl_per_rep: reps.length ? num(vl.lossPerRep, 'pérdida por repetición no calculable (se necesitan ≥ 2 repeticiones válidas)') : { missing: noReps },
-            rep_count: num(reps.length || s.rep_count, 'nº de repeticiones desconocido'),
-            series_order: num(s.series_order, 'orden de la serie desconocido'),
-            date: dateVal(date),
-          },
-        });
-      } else {
-        reps.forEach((r, i) =>
-          out.push({
-            id: `r${r.rep_id}`,
-            athlete: a,
-            date,
-            kind: s.session_kind,
-            origin: `${where} · rep. ${r.rep_number}`,
-            values: {
-              load: num(r.load_kg, 'carga no disponible'),
-              pct1rm: pct1rm(r.load_kg, a),
-              velocity: pos(r.velocity_ms) ? r.velocity_ms : { missing: `${data.velocity_type} no válida en la repetición` },
-              vl_rep: num(vl.losses[i], 'pérdida no calculable (velocidad no válida)'),
-              rep_number: r.rep_number,
-              power: pos(r.power_w) ? r.power_w : { missing: 'potencia no disponible en el archivo' },
-              date: dateVal(date),
-            },
-          }),
-        );
-      }
+      const h = hist.get(s.session_id)!;
+      const st = h.stats;
+      const bad = st.ok ? null : `registro no válido: ${st.reason}`;
+      const n = numbers.get(s.session_id)!;
+      out.push({
+        id: `cmj${s.session_id}`,
+        athlete: a,
+        date: s.session_date,
+        origin: `${a.person_name} · ${a.cycle_name} · registro ${n} (${shortDate(s.session_date)})`,
+        values: {
+          session_number: n,
+          date: dateVal(s.session_date),
+          valid_mean: st.ok ? st.validMean : { missing: bad! },
+          max_height: st.ok ? st.max : { missing: bad! },
+          cv_intra: st.ok ? num(st.cv, 'CV no calculable') : { missing: bad! },
+          diff_hist: !st.ok
+            ? { missing: bad! }
+            : h.historyCount < CMJ_MIN_HISTORY
+              ? { missing: `historial insuficiente (mínimo ${CMJ_MIN_HISTORY} sesiones válidas en la temporada)` }
+              : num(h.diffPct, 'diferencia no calculable'),
+        },
+      });
     }
     return out;
   }
 
-  // Nivel sesión: filas del seguimiento (importadas y manuales).
-  const seriesByKey = new Map<string, AnalysisSeriesRow[]>();
-  for (const s of data.series) {
-    const k = `${s.athlete_id}|${s.session_key}`;
-    seriesByKey.set(k, [...(seriesByKey.get(k) ?? []), s]);
+  if (level === 'cmj_fatigue') {
+    const numbers = numberBy(data.cmj_fatigue, (t) => t.test_date, (t) => t.test_id);
+    const habitual = new Map<number, { id: number; date: string; position: number; heights: (number | null)[] }[]>();
+    for (const s of data.cmj_sessions)
+      habitual.set(s.athlete_id, [...(habitual.get(s.athlete_id) ?? []), { id: s.session_id, date: s.session_date, position: s.position, heights: s.heights }]);
+    const out: Observation[] = [];
+    for (const t of data.cmj_fatigue) {
+      const a = ath.get(t.athlete_id);
+      if (!a) continue;
+      const ref = fatigueReference(t.test_date, habitual.get(t.athlete_id) ?? []);
+      const n = numbers.get(t.test_id)!;
+      t.points.forEach((p, i) => {
+        out.push({
+          id: `fat${t.test_id}_${i}`,
+          athlete: a,
+          date: t.test_date,
+          origin: `${a.person_name} · ${a.cycle_name} · prueba de fatiga ${n} (${shortDate(t.test_date)}) · ${p.time_s ?? '?'} s`,
+          values: {
+            session_number: n,
+            date: dateVal(t.test_date),
+            time_s: typeof p.time_s === 'number' && Number.isFinite(p.time_s) && p.time_s >= 0 ? p.time_s : { missing: 'tiempo no registrado' },
+            height: pos(p.height_cm) ? p.height_cm : { missing: 'altura no registrada' },
+            recovery: !ref.ok
+              ? { missing: `recuperación no calculable: ${ref.reason}` }
+              : num(recoveryPercent(p.height_cm, ref.height), 'recuperación no calculable (altura no registrada)'),
+          },
+        });
+      });
+    }
+    return out;
   }
-  for (const s of data.sessions) {
-    const a = ath.get(s.athlete_id);
-    if (!a) continue;
-    const date = sessionDate(s);
-    const ss = s.source === 'tforce' && s.session_key ? seriesByKey.get(`${s.athlete_id}|${s.session_key}`) ?? [] : null;
-    const manual = 'sesión manual: sin series importadas';
-    out.push({
-      id: `ses${s.session_id}`,
-      athlete: a,
-      date,
-      kind: 'training',
-      origin: `${a.person_name} · ${a.cycle_name} · ${s.label_or_date || 'sesión sin fecha'}${s.source === 'tforce' ? ' (T-Force)' : ' (manual)'}`,
-      values: {
-        load: pos(s.load_kg) ? s.load_kg : { missing: 'carga no registrada' },
-        pct1rm: pct1rm(s.load_kg, a),
-        v1: pos(s.v1_ms) ? s.v1_ms : { missing: 'V1 no registrada' },
-        v2: pos(s.v2_ms) ? s.v2_ms : { missing: 'V2 no registrada' },
-        vl_session: num(velocityLossPercent(s.v1_ms, s.v2_ms), 'pérdida no calculable (V1 o V2 ausente o V2 > V1)'),
-        effort_index: num(effortIndex(s.v1_ms, s.v2_ms), 'índice no calculable (V1 o V2 ausente o V2 > V1)'),
-        n_series: ss ? ss.length : { missing: manual },
-        n_reps: ss ? ss.reduce((t, x) => t + x.rep_count, 0) : { missing: manual },
-        date: dateVal(date),
-      },
-    });
-  }
-  return out;
+
+  // Niveles VBT: solo sesiones de entrenamiento.
+  const repsBySeries = new Map<number, AnalysisRepRow[]>();
+  for (const r of data.reps) repsBySeries.set(r.series_id, [...(repsBySeries.get(r.series_id) ?? []), r]);
+  for (const list of repsBySeries.values()) list.sort((x, y) => x.rep_number - y.rep_number);
+  return trainingUnits(data, ath).map((u) => vbtObservation(u, level, data, repsBySeries));
 }
 
 export interface AnalysisFilters {
   seasonIds: number[] | null;
   cycleIds: number[] | null;
   personIds: number[] | null;
-  kinds: ('pre' | 'post' | 'training')[] | null;
   from: string | null;
   to: string | null;
 }
@@ -287,7 +503,6 @@ export function selectPairs(all: Observation[], x: string, y: string, f: Analysi
     if (f.seasonIds && !f.seasonIds.includes(o.athlete.season_id)) continue;
     if (f.cycleIds && !f.cycleIds.includes(o.athlete.cycle_id)) continue;
     if (f.personIds && !f.personIds.includes(o.athlete.person_id)) continue;
-    if (f.kinds && !f.kinds.includes(o.kind)) continue;
     candidates++;
     if (dateFilter) {
       if (!o.date) {

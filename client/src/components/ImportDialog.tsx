@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { api, type ImportDecisions, type ImportPreview, type ImportSessionView, type ImportSummary, type SessionKind } from '../api.ts';
 import { fmt, parseNum } from '../format.ts';
-import { EXERCISES, EXERCISE_KEYS, type ExerciseKey } from '../../../shared/exercises.ts';
+// Solo ejercicios VBT: la importación T-Force no existe para el CMJ.
+import { EXERCISES, VBT_EXERCISE_KEYS as EXERCISE_KEYS, type VbtExerciseKey as ExerciseKey } from '../../../shared/exercises.ts';
 
 const KIND_LABEL: Record<SessionKind, string> = { pre: 'Pre-test', post: 'Post-test', training: 'Entrenamiento (seguimiento y estado)' };
 const CLASS_LABEL = { test: 'Test', training: 'Entrenamiento', unknown: 'Sin clasificar' } as const;

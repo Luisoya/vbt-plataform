@@ -60,3 +60,60 @@ export function linearRegression(xs: number[], ys: number[]): RegressionResult {
   const r = syy === 0 ? null : sxy / Math.sqrt(sxx * syy);
   return { ok: true, n, a, b, r2, r };
 }
+
+/* ======================================================================
+ * MEDIA GRUPAL Y DISPERSIÓN GRUPAL (evolución por Nº de sesión, tiempo o fecha)
+ *  - Para cada valor de X (p. ej., Nº de sesión): media grupal = Σ valor de los sujetos / nº de sujetos válidos.
+ *  - Si un sujeto tiene varias observaciones con el mismo X (p. ej., la sesión 1 de dos ciclos seleccionados),
+ *    primero se promedian para que cada sujeto cuente UNA vez.
+ *  - Dispersión grupal: desviación típica MUESTRAL entre sujetos (describe()); banda = media ± 1 DE.
+ *    Con un solo sujeto no hay DE ni banda (null).
+ * ====================================================================== */
+export interface SubjectPoint {
+  subject: number;
+  x: number;
+  y: number;
+}
+
+export interface GroupPoint {
+  x: number;
+  /** Nº de sujetos con dato en ese X. */
+  n: number;
+  mean: number;
+  sd: number | null;
+  lower: number | null;
+  upper: number | null;
+}
+
+export interface GroupTrend {
+  group: GroupPoint[];
+  /** Valor de cada sujeto en cada X (ya promediado si tenía varias observaciones), ordenado por X. */
+  subjects: Map<number, { x: number; y: number; n: number }[]>;
+}
+
+export function groupTrend(points: SubjectPoint[]): GroupTrend {
+  const bySubject = new Map<number, Map<number, number[]>>();
+  for (const p of points) {
+    if (!finite(p.x) || !finite(p.y)) continue;
+    const m = bySubject.get(p.subject) ?? new Map<number, number[]>();
+    m.set(p.x, [...(m.get(p.x) ?? []), p.y]);
+    bySubject.set(p.subject, m);
+  }
+  const subjects = new Map<number, { x: number; y: number; n: number }[]>();
+  const byX = new Map<number, number[]>();
+  for (const [s, m] of bySubject) {
+    const list = [...m.entries()]
+      .map(([x, ys]) => ({ x, y: ys.reduce((t, v) => t + v, 0) / ys.length, n: ys.length }))
+      .sort((a, b) => a.x - b.x);
+    subjects.set(s, list);
+    for (const p of list) byX.set(p.x, [...(byX.get(p.x) ?? []), p.y]);
+  }
+  const group = [...byX.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([x, ys]) => {
+      const d = describe(ys);
+      const mean = d.mean as number;
+      return { x, n: d.n, mean, sd: d.sd, lower: d.sd == null ? null : mean - d.sd, upper: d.sd == null ? null : mean + d.sd };
+    });
+  return { group, subjects };
+}

@@ -386,3 +386,287 @@ export function AnalysisScatter({
     />
   );
 }
+
+/* ---------- Análisis científico · evolución: media grupal, banda ±1 DE y sujetos individuales ---------- */
+const BAND_FILL = 'rgba(31,94,255,.14)';
+const SUBJECT_GREY = '#9aa3ad';
+
+export interface TrendGroupPoint {
+  x: number;
+  n: number;
+  mean: number;
+  sd: number | null;
+  lower: number | null;
+  upper: number | null;
+}
+export interface TrendSubject {
+  label: string;
+  /** Índice del deportista (color estable con la dispersión). */
+  colorIndex: number;
+  points: { x: number; y: number; n: number }[];
+}
+
+/**
+ * Eje X = variable que agrupa (Nº de sesión, tiempo o fecha). Línea central = media grupal; área sombreada = ±1 DE
+ * entre sujetos (solo donde hay ≥ 2 sujetos); líneas finas = cada deportista (color propio o gris).
+ */
+export function GroupTrendChart({
+  group,
+  subjects,
+  showMean,
+  showBand,
+  showSubjects,
+  colorSubjects,
+  xLabel,
+  yLabel,
+  xIsDate,
+  formatDate,
+}: {
+  group: TrendGroupPoint[];
+  subjects: TrendSubject[];
+  showMean: boolean;
+  showBand: boolean;
+  showSubjects: boolean;
+  colorSubjects: boolean;
+  xLabel: string;
+  yLabel: string;
+  xIsDate?: boolean;
+  formatDate: (day: number) => string;
+}) {
+  const fx = (v: number) => (xIsDate ? formatDate(v) : fmt(v, Number.isInteger(v) ? 0 : 2));
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const datasets: any[] = [];
+  if (showBand) {
+    datasets.push(
+      {
+        type: 'line',
+        label: 'Media + 1 DE',
+        data: group.map((g) => ({ x: g.x, y: g.upper })),
+        borderColor: 'transparent',
+        backgroundColor: BAND_FILL,
+        pointRadius: 0,
+        pointHitRadius: 0,
+        fill: '+1',
+        spanGaps: false,
+        tension: 0,
+        order: 3,
+        band: true,
+      },
+      {
+        type: 'line',
+        label: 'Media − 1 DE',
+        data: group.map((g) => ({ x: g.x, y: g.lower })),
+        borderColor: 'transparent',
+        backgroundColor: BAND_FILL,
+        pointRadius: 0,
+        pointHitRadius: 0,
+        fill: false,
+        spanGaps: false,
+        tension: 0,
+        order: 3,
+        band: true,
+      },
+    );
+  }
+  if (showMean)
+    datasets.push({
+      type: 'line',
+      label: 'Media grupal',
+      data: group.map((g) => ({ x: g.x, y: g.mean, n: g.n, sd: g.sd })),
+      borderColor: INK,
+      backgroundColor: INK,
+      borderWidth: 2.5,
+      pointRadius: 4,
+      tension: 0,
+      order: 0,
+    });
+  if (showSubjects)
+    for (const s of subjects) {
+      const c = colorSubjects ? PALETTE[s.colorIndex % PALETTE.length] : SUBJECT_GREY;
+      datasets.push({
+        type: 'line',
+        label: s.label,
+        data: s.points,
+        borderColor: c,
+        backgroundColor: c,
+        borderWidth: 1.25,
+        pointRadius: 3,
+        tension: 0,
+        order: 1,
+      });
+    }
+  return (
+    <Chart
+      type="line"
+      data={{ datasets }}
+      options={{
+        maintainAspectRatio: false,
+        animation: false,
+        interaction: { mode: 'nearest', intersect: false },
+        scales: {
+          x: { type: 'linear', title: { display: true, text: xLabel, font: FONT }, ticks: { callback: (v) => fx(Number(v)), ...(xIsDate ? {} : { precision: 0 }) } },
+          y: { title: { display: true, text: yLabel, font: FONT } },
+        },
+        plugins: {
+          legend: {
+            position: 'bottom',
+            labels: { boxWidth: 10, font: FONT, filter: (item, data) => !(data.datasets[item.datasetIndex!] as { band?: boolean }).band },
+          },
+          tooltip: {
+            filter: (item) => !(item.dataset as { band?: boolean }).band,
+            callbacks: {
+              title: (items) => (items.length ? `${xLabel}: ${fx((items[0].raw as { x: number }).x)}` : ''),
+              label: (c) => {
+                const p = c.raw as { x: number; y: number; n: number; sd?: number | null };
+                if (c.dataset.label === 'Media grupal')
+                  return `Media grupal: ${fmt(p.y, 3)} · DE ${p.sd != null ? fmt(p.sd, 3) : 'N/A'} · ${p.n} sujeto${p.n === 1 ? '' : 's'}`;
+                return `${c.dataset.label}: ${fmt(p.y, 3)}${p.n > 1 ? ` (media de ${p.n} observaciones)` : ''}`;
+              },
+            },
+          },
+        },
+      }}
+    />
+  );
+}
+
+/* ---------- CMJ · historial de la temporada ---------- */
+const CMJ_YELLOW = '#d4a106';
+const CMJ_GREEN = '#12945a';
+export const CMJ_LEVEL_COLOR: Record<string, string> = { green: CMJ_GREEN, yellow: CMJ_YELLOW };
+
+export interface CmjHistoryPoint {
+  label: string;
+  validMean: number | null;
+  max: number | null;
+  histMean: number | null;
+  level: string | null;
+}
+
+export function CmjHistoryChart({ points }: { points: CmjHistoryPoint[] }) {
+  const pointColor = points.map((p) => (p.level && CMJ_LEVEL_COLOR[p.level]) || INK);
+  return (
+    <Chart
+      type="line"
+      data={{
+        labels: points.map((p) => p.label),
+        datasets: [
+          {
+            label: 'Altura media válida (cm)',
+            data: points.map((p) => p.validMean),
+            borderColor: INK,
+            backgroundColor: pointColor,
+            pointBorderColor: pointColor,
+            pointRadius: 6,
+            borderWidth: 1.5,
+            spanGaps: true,
+            tension: 0,
+          },
+          {
+            label: 'Media histórica (cm)',
+            data: points.map((p) => p.histMean),
+            borderColor: ACCENT,
+            backgroundColor: ACCENT,
+            borderDash: [5, 4],
+            pointRadius: 0,
+            borderWidth: 1.5,
+            spanGaps: true,
+            tension: 0,
+          },
+          {
+            label: 'Altura máxima (cm)',
+            data: points.map((p) => p.max),
+            borderColor: PRE_GREY,
+            backgroundColor: PRE_GREY,
+            pointRadius: 3,
+            borderWidth: 1,
+            spanGaps: true,
+            tension: 0,
+          },
+        ],
+      }}
+      options={{
+        maintainAspectRatio: false,
+        animation: false,
+        interaction: { mode: 'index', intersect: false },
+        scales: {
+          x: { title: { display: true, text: 'Registro habitual (fecha · ciclo)', font: FONT } },
+          y: { title: { display: true, text: 'Altura (cm)', font: FONT } },
+        },
+        plugins: {
+          legend: { position: 'bottom', labels: { boxWidth: 10, font: FONT } },
+          tooltip: { callbacks: { label: (c) => `${c.dataset.label}: ${fmt(c.parsed.y, 1)}` } },
+        },
+      }}
+    />
+  );
+}
+
+/* ---------- CMJ-fatiga · curva de recuperación ---------- */
+export function RecoveryChart({
+  points,
+  reference,
+}: {
+  points: { time: number; height: number | null; recovery: number | null }[];
+  reference: number | null;
+}) {
+  const sorted = [...points].sort((a, b) => a.time - b.time);
+  const times = sorted.map((p) => p.time);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const datasets: any[] = [
+    {
+      type: 'line',
+      label: 'Altura (cm)',
+      data: sorted.map((p) => ({ x: p.time, y: p.height, recovery: p.recovery })),
+      borderColor: INK,
+      backgroundColor: ACCENT,
+      pointRadius: 5,
+      borderWidth: 1.5,
+      spanGaps: true,
+      tension: 0,
+    },
+  ];
+  if (reference != null && times.length)
+    datasets.push({
+      type: 'line',
+      label: 'Referencia: CMJ habitual del día (cm)',
+      data: [
+        { x: Math.min(0, ...times), y: reference },
+        { x: Math.max(...times), y: reference },
+      ],
+      borderColor: POS,
+      borderDash: [5, 4],
+      borderWidth: 1.5,
+      pointRadius: 0,
+      pointHitRadius: 0,
+      tension: 0,
+      reference: true,
+    });
+  return (
+    <Chart
+      type="line"
+      data={{ datasets }}
+      options={{
+        maintainAspectRatio: false,
+        animation: false,
+        scales: {
+          x: { type: 'linear', title: { display: true, text: 'Tiempo (s)', font: FONT } },
+          y: { title: { display: true, text: 'Altura (cm)', font: FONT } },
+        },
+        plugins: {
+          legend: { position: 'bottom', labels: { boxWidth: 10, font: FONT } },
+          tooltip: {
+            filter: (item) => !(item.dataset as { reference?: boolean }).reference,
+            callbacks: {
+              title: (items) => (items.length ? `${fmt((items[0].raw as { x: number }).x, 1)} s` : ''),
+              label: (c) => {
+                const p = c.raw as { y: number | null; recovery: number | null };
+                return `Altura ${fmt(p.y, 1)} cm · recuperación ${p.recovery != null ? `${fmt(p.recovery, 1)} %` : 'N/A'}`;
+              },
+            },
+          },
+        },
+      }}
+    />
+  );
+}

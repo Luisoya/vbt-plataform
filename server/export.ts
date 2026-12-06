@@ -6,14 +6,16 @@
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 import type { DB } from './db.ts';
 import { SCHEMA_VERSION } from './db.ts';
-import { EXERCISES, type ExerciseKey, type TestKey } from '../shared/exercises.ts';
+import { EXERCISES, isVbtExerciseKey, type ExerciseKey, type TestKey } from '../shared/exercises.ts';
 import { effortIndex, statusDifferencePercent, velocityLossPercent } from '../shared/calc.ts';
 import { loadVelocityCurve, type LoadVelocityCurve } from '../shared/curve.ts';
 import { INTENSITY_PERCENTS, intensityFit, intensityTable, rowRegressionReference, type IntensityFitResult } from '../shared/intensityTable.ts';
+import { cmjSessionStats, CMJ_MAX_JUMPS, fatigueReference, recoveryPercent } from '../shared/cmj.ts';
 
 export const EXPORT_FORMAT = 'vbt-cycle-export';
+// Los CSV del CMJ son archivos nuevos y opcionales: las exportaciones anteriores se siguen leyendo (misma versión).
 export const EXPORT_FORMAT_VERSION = 1;
-export const CALC_VERSION = '2026-11-22';
+export const CALC_VERSION = '2026-12-03';
 
 type Row = Record<string, string | number | null>;
 
@@ -70,6 +72,14 @@ const COLS = {
     'series_order', 'source_folder',
   ],
   reps: ['rep_id', 'series_id', 'rep_number', 'load_kg', 'vmp_ms', 'vmax_ms', 'mean_propulsive_power_w'],
+  cmjSessions: [
+    'cmj_session_id', 'athlete_id', 'session_date', 'position', 'jump1_cm', 'jump2_cm', 'jump3_cm', 'jump4_cm', 'jump5_cm', 'n_jumps',
+    'valid_mean_cm', 'max_cm', 'sd_cm', 'cv_pct', 'invalid_reason',
+  ],
+  cmjFatigue: [
+    'point_id', 'test_id', 'athlete_id', 'test_date', 'test_position', 'point_position', 'time_s', 'height_cm', 'reference_cm',
+    'recovery_pct', 'no_reference_reason',
+  ],
 } as const;
 
 /** Genera el ZIP de exportación de un ciclo. */
@@ -91,8 +101,68 @@ export function exportCycle(db: DB, cycleId: number): { fileName: string; data: 
   const status: Row[] = [];
   const series: Row[] = [];
   const reps: Row[] = [];
+  const cmjSessions: Row[] = [];
+  const cmjFatigue: Row[] = [];
 
   for (const a of athletes) {
+    if (!isVbtExerciseKey(a.exercise)) {
+      // CMJ: solo datos medidos + resultados calculados con shared/cmj.ts (sin tests carga-velocidad).
+      athletesCsv.push({ athlete_id: a.id, person_id: a.person_id, person_name: a.person_name, exercise: a.exercise, name: a.name, velocity_type: null });
+      const habitual = (db.prepare('SELECT id, session_date, position FROM cmj_sessions WHERE athlete_id = ? ORDER BY session_date, position, id').all(a.id) as Array<{
+        id: number;
+        session_date: string;
+        position: number;
+      }>).map((s) => {
+        const heights: (number | null)[] = Array(CMJ_MAX_JUMPS).fill(null);
+        for (const j of db.prepare('SELECT jump_number, height_cm FROM cmj_jumps WHERE session_id = ?').all(s.id) as Array<{ jump_number: number; height_cm: number }>)
+          heights[j.jump_number - 1] = j.height_cm;
+        return { ...s, heights };
+      });
+      for (const s of habitual) {
+        const st = cmjSessionStats(s.heights);
+        cmjSessions.push({
+          cmj_session_id: s.id,
+          athlete_id: a.id,
+          session_date: s.session_date,
+          position: s.position,
+          ...Object.fromEntries(s.heights.map((h, i) => [`jump${i + 1}_cm`, h])),
+          n_jumps: st.n,
+          valid_mean_cm: st.ok ? st.validMean : null,
+          max_cm: st.ok ? st.max : null,
+          sd_cm: st.ok ? st.sd : null,
+          cv_pct: st.ok ? st.cv : null,
+          invalid_reason: st.ok ? null : st.reason,
+        });
+      }
+      const refs = habitual.map((s) => ({ id: s.id, date: s.session_date, position: s.position, heights: s.heights }));
+      for (const t of db.prepare('SELECT id, test_date, position FROM cmj_fatigue_tests WHERE athlete_id = ? ORDER BY test_date, position, id').all(a.id) as Array<{
+        id: number;
+        test_date: string;
+        position: number;
+      }>) {
+        const ref = fatigueReference(t.test_date, refs);
+        for (const p of db.prepare('SELECT id, time_s, height_cm, position FROM cmj_fatigue_points WHERE test_id = ? ORDER BY position, id').all(t.id) as Array<{
+          id: number;
+          time_s: number | null;
+          height_cm: number | null;
+          position: number;
+        }>)
+          cmjFatigue.push({
+            point_id: p.id,
+            test_id: t.id,
+            athlete_id: a.id,
+            test_date: t.test_date,
+            test_position: t.position,
+            point_position: p.position,
+            time_s: p.time_s,
+            height_cm: p.height_cm,
+            reference_cm: ref.ok ? ref.height : null,
+            recovery_pct: ref.ok ? recoveryPercent(p.height_cm, ref.height) : null,
+            no_reference_reason: ref.ok ? null : ref.reason,
+          });
+      }
+      continue;
+    }
     const vt = EXERCISES[a.exercise].velocityVariable;
     athletesCsv.push({ athlete_id: a.id, person_id: a.person_id, person_name: a.person_name, exercise: a.exercise, name: a.name, velocity_type: vt });
     const pts = db.prepare('SELECT * FROM test_points WHERE athlete_id = ? ORDER BY test, position, id').all(a.id) as Array<Record<string, number | string | null>>;
@@ -210,6 +280,8 @@ export function exportCycle(db: DB, cycleId: number): { fileName: string; data: 
     'athlete_status.csv': toCsv([...COLS.status], status),
     'loads_velocities.csv': toCsv([...COLS.series], series),
     'repetitions.csv': toCsv([...COLS.reps], reps),
+    'cmj_sessions.csv': toCsv([...COLS.cmjSessions], cmjSessions),
+    'cmj_fatigue.csv': toCsv([...COLS.cmjFatigue], cmjFatigue),
   };
   const manifest = {
     format: EXPORT_FORMAT,
@@ -232,9 +304,13 @@ export function exportCycle(db: DB, cycleId: number): { fileName: string; data: 
       tracking: 'V1 = repetición más rápida de la 1.ª serie principal; V2 = última repetición de esa serie; %pérdida = (V1 − V2)/V1·100; índice de esfuerzo = V1 · %pérdida.',
       status: 'Diferencia (%) = (velocidad actual − referencia del Pre-test)/referencia · 100, sin extrapolar.',
       repetitions: 'repetitions.csv: una fila por repetición importada de T-Force (hoja SUBIDAS) con VMP y VMAX en bruto; la variable que usa cada ejercicio es la indicada en athletes.csv (velocity_type). Pérdida de velocidad de la repetición = (Vmáx de la serie − V)/Vmáx de la serie · 100.',
+      cmj: 'cmj_sessions.csv: registro habitual (3 o 5 saltos, cm). Altura media válida = media de los 3 saltos centrales (con 5 saltos se eliminan el mayor y el menor; con 3, media directa). Altura máxima = mayor salto. SD = desviación típica muestral (n − 1) de los 3 saltos usados; CV (%) = SD / altura media válida · 100. cmj_fatigue.csv: un salto por instante temporal; referencia = altura media válida del último CMJ habitual del mismo día; recuperación (%) = altura / referencia · 100. El CV histórico y el cambio significativo se calculan por persona en la temporada (no se exportan como dato).',
     },
     files: Object.keys(files),
-    counts: { athletes: athletesCsv.length, points: points.length, tracking: tracking.length, status: status.length, series: series.length, repetitions: reps.length },
+    counts: {
+      athletes: athletesCsv.length, points: points.length, tracking: tracking.length, status: status.length, series: series.length, repetitions: reps.length,
+      cmj_sessions: cmjSessions.length, cmj_fatigue_points: cmjFatigue.length,
+    },
   };
   const zip = zipSync({ 'manifest.json': strToU8(JSON.stringify(manifest, null, 2)), ...Object.fromEntries(Object.entries(files).map(([k, v]) => [k, strToU8(v)])) });
   const fileName = `ciclo-${cycle.year}-${cycle.number}.zip`;
@@ -311,6 +387,33 @@ export function restoreCycle(db: DB, zip: Uint8Array): number {
       db.prepare('INSERT INTO status_entries (athlete_id, session_datetime, load_kg, best_velocity_ms, velocity_type, source_series_id) VALUES (?, ?, ?, ?, ?, ?)').run(
         athleteMap.get(e.athlete_id), e.session_datetime, num(e.load_kg), num(e.best_velocity_ms), e.velocity_type, sid(e.source_series_id),
       );
+    // CMJ (exportaciones de 2026-12 o posteriores): saltos del registro habitual y puntos de las pruebas de fatiga.
+    const now = new Date().toISOString();
+    if (files['cmj_sessions.csv'])
+      for (const s of csv('cmj_sessions.csv')) {
+        const id = Number(
+          db.prepare('INSERT INTO cmj_sessions (athlete_id, session_date, position, created_at) VALUES (?, ?, ?, ?)').run(athleteMap.get(s.athlete_id), s.session_date, num(s.position), now)
+            .lastInsertRowid,
+        );
+        for (let j = 1; j <= CMJ_MAX_JUMPS; j++) {
+          const h = num(s[`jump${j}_cm`]);
+          if (h != null) db.prepare('INSERT INTO cmj_jumps (session_id, jump_number, height_cm) VALUES (?, ?, ?)').run(id, j, h);
+        }
+      }
+    if (files['cmj_fatigue.csv']) {
+      const testMap = new Map<string, number>();
+      for (const p of csv('cmj_fatigue.csv')) {
+        if (!testMap.has(p.test_id))
+          testMap.set(
+            p.test_id,
+            Number(
+              db.prepare('INSERT INTO cmj_fatigue_tests (athlete_id, test_date, position, created_at) VALUES (?, ?, ?, ?)').run(athleteMap.get(p.athlete_id), p.test_date, num(p.test_position), now)
+                .lastInsertRowid,
+            ),
+          );
+        db.prepare('INSERT INTO cmj_fatigue_points (test_id, time_s, height_cm, position) VALUES (?, ?, ?, ?)').run(testMap.get(p.test_id), num(p.time_s), num(p.height_cm), num(p.point_position));
+      }
+    }
     return cycleId;
   })();
 }

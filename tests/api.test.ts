@@ -235,7 +235,7 @@ describe('Separación estricta de datos', () => {
     await request(app).get(`/api/cycles/2/exercises/squat/athletes/${c1.id}`).expect(404);
 
     const cy1 = await request(app).get('/api/cycles/1');
-    expect(cy1.body.counts).toEqual({ squat: 1, bench: 0, row: 0 });
+    expect(cy1.body.counts).toEqual({ squat: 1, bench: 0, row: 0, cmj: 0 });
   });
 
   it('no se puede editar ni borrar un punto o sesión de otro deportista', async () => {

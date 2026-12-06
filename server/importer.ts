@@ -5,7 +5,8 @@
  */
 import { randomUUID } from 'node:crypto';
 import type { DB } from './db.ts';
-import { EXERCISES, isExerciseKey, type ExerciseKey, type TestKey } from '../shared/exercises.ts';
+// La importación T-Force solo existe para los ejercicios VBT (el CMJ se registra a mano).
+import { EXERCISES, isVbtExerciseKey as isExerciseKey, type VbtExerciseKey as ExerciseKey, type TestKey } from '../shared/exercises.ts';
 import {
   analyzeSession,
   groupSessions,
@@ -57,6 +58,7 @@ function athleteInfo(db: DB, id: number): AthleteInfo {
     )
     .get(id) as AthleteInfo | undefined;
   if (!a) throw new ImportError(404, 'Deportista no encontrado');
+  if (!isExerciseKey(a.exercise)) throw new ImportError(400, 'La importación T-Force solo está disponible en los ejercicios de carga-velocidad.');
   return a;
 }
 

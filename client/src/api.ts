@@ -30,7 +30,7 @@ export interface AthleteDTO {
   id: number;
   cycle_id: number;
   person_id: number;
-  exercise: 'squat' | 'bench' | 'row';
+  exercise: 'squat' | 'bench' | 'row' | 'cmj';
   name: string;
   tests: { pre: TestDTO; post: TestDTO };
   sessions: SessionDTO[];
@@ -52,13 +52,37 @@ export interface SeasonDeleteSummaryDTO {
   season: SeasonDTO;
   cycles: number;
   athletes: number;
-  records: { test_points: number; sessions: number; status_entries: number; imported_series: number };
+  records: DeleteRecordsDTO;
 }
 export interface DeleteSummaryDTO {
   cycle: { id: number; name: string; number: number };
   season: SeasonDTO;
   athletes: number;
-  records: { test_points: number; sessions: number; status_entries: number; imported_series: number };
+  records: DeleteRecordsDTO;
+}
+export interface DeleteRecordsDTO {
+  test_points: number;
+  sessions: number;
+  status_entries: number;
+  imported_series: number;
+  cmj_sessions: number;
+  cmj_fatigue_tests: number;
+}
+
+/* ---------- CMJ ---------- */
+export interface CmjSessionDTO { id: number; session_date: string; position: number; heights: (number | null)[] }
+export interface CmjHistoryDTO extends CmjSessionDTO { athlete_id: number; cycle_id: number; cycle_name: string; cycle_number: number }
+export interface CmjFatiguePointDTO { id: number; time_s: number | null; height_cm: number | null; position: number }
+export interface CmjFatigueTestDTO { id: number; test_date: string; position: number; points: CmjFatiguePointDTO[] }
+export interface CmjDataDTO {
+  athlete_id: number;
+  person_id: number;
+  cycle: { id: number; name: string; number: number };
+  season: { id: number; name: string };
+  sessions: CmjSessionDTO[];
+  /** Registros habituales de la misma persona en la temporada (todos sus ciclos), en orden cronológico. */
+  history: CmjHistoryDTO[];
+  fatigue: CmjFatigueTestDTO[];
 }
 
 export class ApiError extends Error {
@@ -204,6 +228,22 @@ export const api = {
   ) => queueSave(`session:${sessionId}`, 'PATCH', `/api/athletes/${athleteId}/sessions/${sessionId}`, fields),
   deleteSession: (athleteId: number, sessionId: number) => mutate<void>('DELETE', `/api/athletes/${athleteId}/sessions/${sessionId}`),
   sessionDetail: (athleteId: number, sessionId: number) => get<SessionDetailDTO>(`/api/athletes/${athleteId}/sessions/${sessionId}/detail`),
+  cmj: (athleteId: number) => get<CmjDataDTO>(`/api/athletes/${athleteId}/cmj`),
+  addCmjSession: (athleteId: number, session_date: string) => mutate<CmjSessionDTO>('POST', `/api/athletes/${athleteId}/cmj/sessions`, { session_date }),
+  saveCmjSession: (athleteId: number, sessionId: number, fields: { session_date?: string; heights?: (number | null)[] }) =>
+    queueSave(`cmj:${sessionId}`, 'PATCH', `/api/athletes/${athleteId}/cmj/sessions/${sessionId}`, fields),
+  deleteCmjSession: (athleteId: number, sessionId: number) => mutate<void>('DELETE', `/api/athletes/${athleteId}/cmj/sessions/${sessionId}`),
+  addFatigueTest: (athleteId: number, test_date: string, times: number[]) =>
+    mutate<CmjFatigueTestDTO>('POST', `/api/athletes/${athleteId}/cmj/fatigue`, { test_date, times }),
+  saveFatigueTest: (athleteId: number, testId: number, test_date: string) =>
+    queueSave(`fatigue:${testId}`, 'PATCH', `/api/athletes/${athleteId}/cmj/fatigue/${testId}`, { test_date }),
+  deleteFatigueTest: (athleteId: number, testId: number) => mutate<void>('DELETE', `/api/athletes/${athleteId}/cmj/fatigue/${testId}`),
+  addFatiguePoint: (athleteId: number, testId: number, time_s: number | null) =>
+    mutate<CmjFatiguePointDTO>('POST', `/api/athletes/${athleteId}/cmj/fatigue/${testId}/points`, { time_s }),
+  saveFatiguePoint: (athleteId: number, pointId: number, fields: { time_s?: number | null; height_cm?: number | null }) =>
+    queueSave(`fatigue-point:${pointId}`, 'PATCH', `/api/athletes/${athleteId}/cmj/fatigue-points/${pointId}`, fields),
+  deleteFatiguePoint: (athleteId: number, pointId: number) => mutate<void>('DELETE', `/api/athletes/${athleteId}/cmj/fatigue-points/${pointId}`),
+
   analysisData: (exercise: string) => get<AnalysisDataDTO>(`/api/analysis/data?exercise=${encodeURIComponent(exercise)}`),
 
   /** Importación T-Force: sube el ZIP y devuelve la vista previa (no guarda nada). */

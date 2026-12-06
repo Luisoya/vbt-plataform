@@ -1,14 +1,22 @@
 /**
- * Configuración por ejercicio. Cada ejercicio usa EXCLUSIVAMENTE su variable de velocidad:
+ * Configuración por ejercicio. Cada ejercicio VBT usa EXCLUSIVAMENTE su variable de velocidad:
  *  - Sentadilla profunda y press de banca: VMP (velocidad media propulsiva). Etiqueta T-Force «Vel. Media Fase Propulsiva (m/s)».
  *  - Remo tumbado: VMAX (velocidad máxima). Etiqueta T-Force «Vel. Máxima (m/s)».
+ * CMJ (salto con contramovimiento): ejercicio de tipo «salto» (altura en cm, registro manual; cálculos en shared/cmj.ts).
+ * Se integra como un ejercicio más (temporada → ciclo → ejercicio → deportista) con sus propias pestañas.
  */
-export type ExerciseKey = 'squat' | 'bench' | 'row';
+export type ExerciseKey = 'squat' | 'bench' | 'row' | 'cmj';
+/** Ejercicios de carga-velocidad (VBT): los únicos con tests, seguimiento, estado e importación T-Force. */
+export type VbtExerciseKey = 'squat' | 'bench' | 'row';
+/** Tipo de ejercicio: 'vbt' (carga-velocidad) o 'jump' (altura de salto). */
+export type ExerciseKind = 'vbt' | 'jump';
 export type VelocityVariable = 'VMP' | 'VMAX';
 export type TestKey = 'pre' | 'post';
 
+/** Configuración de un ejercicio VBT (carga-velocidad). */
 export interface ExerciseConfig {
-  key: ExerciseKey;
+  key: VbtExerciseKey;
+  kind: 'vbt';
   name: string;
   slug: string;
   velocityVariable: VelocityVariable;
@@ -27,12 +35,26 @@ export interface ExerciseConfig {
   model: 'poly2' | 'row-fixed';
 }
 
-export const EXERCISE_KEYS: ExerciseKey[] = ['squat', 'bench', 'row'];
+/** Configuración de un ejercicio de salto (CMJ). */
+export interface JumpExerciseConfig {
+  key: 'cmj';
+  kind: 'jump';
+  name: string;
+  slug: string;
+  /** Descripción de la variable medida (se muestra bajo el título del ejercicio). */
+  measureName: string;
+}
+
+export type AnyExerciseConfig = ExerciseConfig | JumpExerciseConfig;
+
+export const EXERCISE_KEYS: ExerciseKey[] = ['squat', 'bench', 'row', 'cmj'];
+export const VBT_EXERCISE_KEYS: VbtExerciseKey[] = ['squat', 'bench', 'row'];
 export const TEST_KEYS: TestKey[] = ['pre', 'post'];
 
-export const EXERCISES: Record<ExerciseKey, ExerciseConfig> = {
+export const EXERCISES: { [K in VbtExerciseKey]: ExerciseConfig } & { cmj: JumpExerciseConfig } = {
   squat: {
     key: 'squat',
+    kind: 'vbt',
     name: 'Sentadilla profunda',
     slug: 'sentadilla-profunda',
     velocityVariable: 'VMP',
@@ -44,6 +66,7 @@ export const EXERCISES: Record<ExerciseKey, ExerciseConfig> = {
   },
   bench: {
     key: 'bench',
+    kind: 'vbt',
     name: 'Press de banca',
     slug: 'press-de-banca',
     velocityVariable: 'VMP',
@@ -55,6 +78,7 @@ export const EXERCISES: Record<ExerciseKey, ExerciseConfig> = {
   },
   row: {
     key: 'row',
+    kind: 'vbt',
     name: 'Remo tumbado',
     slug: 'remo-tumbado',
     velocityVariable: 'VMAX',
@@ -64,16 +88,32 @@ export const EXERCISES: Record<ExerciseKey, ExerciseConfig> = {
       'Remo tumbado: regresión individual polinómica de 2.º grado VMAX = a·%1RM² + b·%1RM + c con %1RM = 100 · carga / 1RM medido (mínimo 3 pares). Introduce el 1RM medido para calcularla.',
     model: 'row-fixed',
   },
+  cmj: {
+    key: 'cmj',
+    kind: 'jump',
+    name: 'CMJ',
+    slug: 'cmj',
+    measureName: 'altura del salto con contramovimiento (cm), registro manual',
+  },
 };
 
 export function isExerciseKey(v: unknown): v is ExerciseKey {
   return typeof v === 'string' && (EXERCISE_KEYS as string[]).includes(v);
 }
 
+export function isVbtExerciseKey(v: unknown): v is VbtExerciseKey {
+  return typeof v === 'string' && (VBT_EXERCISE_KEYS as string[]).includes(v);
+}
+
+/** Etiqueta corta del ejercicio (insignia): VMP / VMAX en VBT, «cm» en CMJ. */
+export function exerciseTag(ex: AnyExerciseConfig): string {
+  return ex.kind === 'vbt' ? ex.velocityVariable : 'cm';
+}
+
 export function isTestKey(v: unknown): v is TestKey {
   return typeof v === 'string' && (TEST_KEYS as string[]).includes(v);
 }
 
-export function exerciseFromSlug(slug: string | undefined): ExerciseConfig | undefined {
+export function exerciseFromSlug(slug: string | undefined): AnyExerciseConfig | undefined {
   return EXERCISE_KEYS.map((k) => EXERCISES[k]).find((e) => e.slug === slug);
 }

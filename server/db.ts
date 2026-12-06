@@ -277,6 +277,67 @@ MIGRATIONS.push({
   },
 });
 
+MIGRATIONS.push({
+  version: 7,
+  name: 'ejercicio CMJ: registro habitual y CMJ-fatiga',
+  up: (db) => {
+    // El CMJ es un ejercicio más (athletes.exercise = 'cmj'). SQLite no permite cambiar un CHECK: se reconstruye
+    // `athletes` con el mismo patrón que la v5 (tabla nueva + copia de todas las filas con su id + renombrado).
+    // Las tablas hijas siguen apuntando a «athletes» por nombre y conservan sus filas (las claves foráneas están
+    // desactivadas durante la migración y se comprueban al terminar). `tforce_series` y `exercise_aliases` no se
+    // tocan: el CMJ se registra a mano y nunca tiene series T-Force ni alias de importación.
+    db.exec(`
+      CREATE TABLE athletes_new (
+        id        INTEGER PRIMARY KEY AUTOINCREMENT,
+        cycle_id  INTEGER NOT NULL REFERENCES cycles(id) ON DELETE CASCADE,
+        exercise  TEXT    NOT NULL CHECK (exercise IN ('squat', 'bench', 'row', 'cmj')),
+        name      TEXT    NOT NULL,
+        person_id INTEGER REFERENCES persons(id)
+      );
+      INSERT INTO athletes_new (id, cycle_id, exercise, name, person_id) SELECT id, cycle_id, exercise, name, person_id FROM athletes;
+      DROP TABLE athletes;
+      ALTER TABLE athletes_new RENAME TO athletes;
+      CREATE INDEX idx_athletes_cycle_ex ON athletes(cycle_id, exercise);
+      CREATE UNIQUE INDEX idx_athletes_person ON athletes(cycle_id, exercise, person_id);
+
+      -- Registro habitual: una sesión (fecha) con 3 o 5 saltos (altura en cm, por orden de ejecución).
+      CREATE TABLE cmj_sessions (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        athlete_id   INTEGER NOT NULL REFERENCES athletes(id) ON DELETE CASCADE,
+        session_date TEXT    NOT NULL,
+        position     INTEGER NOT NULL,
+        created_at   TEXT    NOT NULL
+      );
+      CREATE INDEX idx_cmj_sessions_athlete ON cmj_sessions(athlete_id);
+      CREATE TABLE cmj_jumps (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id  INTEGER NOT NULL REFERENCES cmj_sessions(id) ON DELETE CASCADE,
+        jump_number INTEGER NOT NULL CHECK (jump_number BETWEEN 1 AND 5),
+        height_cm   REAL    NOT NULL,
+        UNIQUE (session_id, jump_number)
+      );
+
+      -- CMJ-fatiga: una prueba (fecha) con un salto por instante temporal (tiempos configurables).
+      CREATE TABLE cmj_fatigue_tests (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        athlete_id INTEGER NOT NULL REFERENCES athletes(id) ON DELETE CASCADE,
+        test_date  TEXT    NOT NULL,
+        position   INTEGER NOT NULL,
+        created_at TEXT    NOT NULL
+      );
+      CREATE INDEX idx_cmj_fatigue_athlete ON cmj_fatigue_tests(athlete_id);
+      CREATE TABLE cmj_fatigue_points (
+        id        INTEGER PRIMARY KEY AUTOINCREMENT,
+        test_id   INTEGER NOT NULL REFERENCES cmj_fatigue_tests(id) ON DELETE CASCADE,
+        time_s    REAL,
+        height_cm REAL,
+        position  INTEGER NOT NULL
+      );
+      CREATE INDEX idx_cmj_fatigue_points_test ON cmj_fatigue_points(test_id);
+    `);
+  },
+});
+
 export const SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;
 
 export interface OpenDbOptions {

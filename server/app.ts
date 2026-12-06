@@ -3,7 +3,8 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { DB } from './db.ts';
-import { EXERCISES, EXERCISE_KEYS, isExerciseKey, isTestKey, type ExerciseKey, type TestKey } from '../shared/exercises.ts';
+import { EXERCISES, EXERCISE_KEYS, isExerciseKey, isTestKey, isVbtExerciseKey, type ExerciseKey, type TestKey } from '../shared/exercises.ts';
+import { DEFAULT_FATIGUE_TIMES, CMJ_MAX_JUMPS } from '../shared/cmj.ts';
 import { markManualEdit, syncTransferFrom, syncTransferInto } from './transfer.ts';
 import { confirmImport, ImportError, previewImport, refreshPreview, type Decisions } from './importer.ts';
 import { MAX_ZIP_BYTES, normName, ZipRejectedError } from './tforce.ts';
@@ -236,6 +237,8 @@ export function createApp(db: DB) {
         sessions: n(`SELECT COUNT(*) AS n FROM sessions WHERE athlete_id IN (${ath})`),
         status_entries: n(`SELECT COUNT(*) AS n FROM status_entries WHERE athlete_id IN (${ath})`),
         imported_series: n(`SELECT COUNT(*) AS n FROM tforce_series WHERE athlete_id IN (${ath})`),
+        cmj_sessions: n(`SELECT COUNT(*) AS n FROM cmj_sessions WHERE athlete_id IN (${ath})`),
+        cmj_fatigue_tests: n(`SELECT COUNT(*) AS n FROM cmj_fatigue_tests WHERE athlete_id IN (${ath})`),
       },
     };
   }
@@ -300,6 +303,8 @@ export function createApp(db: DB) {
         sessions: n(`SELECT COUNT(*) AS n FROM sessions WHERE athlete_id IN (${sub})`),
         status_entries: n(`SELECT COUNT(*) AS n FROM status_entries WHERE athlete_id IN (${sub})`),
         imported_series: n(`SELECT COUNT(*) AS n FROM tforce_series WHERE athlete_id IN (${sub})`),
+        cmj_sessions: n(`SELECT COUNT(*) AS n FROM cmj_sessions WHERE athlete_id IN (${sub})`),
+        cmj_fatigue_tests: n(`SELECT COUNT(*) AS n FROM cmj_fatigue_tests WHERE athlete_id IN (${sub})`),
       },
     };
   }
@@ -367,11 +372,14 @@ export function createApp(db: DB) {
       throw new HttpError(409, `${person.name} ya está en este ciclo y ejercicio`);
     const a = db.transaction(() => {
       const id = Number(q.insertAthlete.run(c.id, ex, person!.name, person!.id).lastInsertRowid);
-      // Pre y post tienen parámetros independientes; V1RM por defecto según el ejercicio (null en remo tumbado).
-      q.insertParams.run(id, 'pre', EXERCISES[ex].defaultV1rm, null);
-      q.insertParams.run(id, 'post', EXERCISES[ex].defaultV1rm, null);
-      // Transferencia automática desde el Post-test del ciclo anterior (misma temporada), si existe.
-      syncTransferInto(db, id);
+      // El CMJ no tiene tests carga-velocidad: sin parámetros V1RM/1RM ni transferencia Post-test → Pre-test.
+      if (isVbtExerciseKey(ex)) {
+        // Pre y post tienen parámetros independientes; V1RM por defecto según el ejercicio (null en remo tumbado).
+        q.insertParams.run(id, 'pre', EXERCISES[ex].defaultV1rm, null);
+        q.insertParams.run(id, 'post', EXERCISES[ex].defaultV1rm, null);
+        // Transferencia automática desde el Post-test del ciclo anterior (misma temporada), si existe.
+        syncTransferInto(db, id);
+      }
       return requireAthlete(id);
     })();
     res.status(201).json(athleteDetail(a));
@@ -511,6 +519,7 @@ export function createApp(db: DB) {
       | { id: number; source: string; source_series_id: number | null }
       | undefined;
     if (!s) throw new HttpError(404, 'Sesión no encontrada para este deportista');
+    if (!isVbtExerciseKey(a.exercise)) throw new HttpError(400, 'El detalle de series solo existe en los ejercicios de carga-velocidad');
     const vt = EXERCISES[a.exercise].velocityVariable;
     const none = (reason: string) => res.json({ session_id: s.id, velocity_type: vt, has_detail: false, reason, order_uncertain: false, series: [] });
     if (s.source !== 'tforce') return none('Sesión registrada manualmente: solo se conservan los valores resumidos (carga, V1 y V2).');
@@ -551,6 +560,233 @@ export function createApp(db: DB) {
     res.status(204).end();
   });
 
+  /* ---------- CMJ: registro habitual (3 o 5 saltos) y CMJ-fatiga (1 salto por instante temporal) ----------
+   * Solo se guardan los datos medidos (fechas, alturas y tiempos). Altura media válida, máxima, SD, CV, historial,
+   * cambio significativo y recuperación se calculan siempre con shared/cmj.ts (interfaz, exportación y análisis).
+   */
+  function requireCmjAthlete(id: number): AthleteRow {
+    const a = requireAthlete(id);
+    if (a.exercise !== 'cmj') throw new HttpError(400, 'Este deportista no pertenece al ejercicio CMJ');
+    return a;
+  }
+
+  /** Fecha obligatoria «AAAA-MM-DD» válida. */
+  function dateField(body: Record<string, unknown>, key: string, required: boolean): string | undefined {
+    if (!(key in body)) {
+      if (required) throw new HttpError(400, `La fecha (${key}) es obligatoria`);
+      return undefined;
+    }
+    const v = body[key];
+    const m = typeof v === 'string' ? v.match(/^(\d{4})-(\d{2})-(\d{2})$/) : null;
+    const d = m ? new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))) : null;
+    if (!m || !d || d.getUTCMonth() !== Number(m[2]) - 1 || d.getUTCDate() !== Number(m[3])) throw new HttpError(400, `Fecha no válida en ${key} (AAAA-MM-DD)`);
+    return v as string;
+  }
+
+  function cmjSessionsOf(athleteId: number) {
+    const rows = db.prepare('SELECT id, session_date, position FROM cmj_sessions WHERE athlete_id = ? ORDER BY session_date, position, id').all(athleteId) as Array<{
+      id: number;
+      session_date: string;
+      position: number;
+    }>;
+    return rows.map((r) => ({ ...r, heights: cmjHeights(r.id) }));
+  }
+
+  function cmjHeights(sessionId: number): (number | null)[] {
+    const heights: (number | null)[] = Array(CMJ_MAX_JUMPS).fill(null);
+    for (const j of db.prepare('SELECT jump_number, height_cm FROM cmj_jumps WHERE session_id = ?').all(sessionId) as Array<{ jump_number: number; height_cm: number }>)
+      heights[j.jump_number - 1] = j.height_cm;
+    return heights;
+  }
+
+  function cmjFatigueOf(athleteId: number) {
+    const tests = db.prepare('SELECT id, test_date, position FROM cmj_fatigue_tests WHERE athlete_id = ? ORDER BY test_date, position, id').all(athleteId) as Array<{
+      id: number;
+      test_date: string;
+      position: number;
+    }>;
+    const pq = db.prepare('SELECT id, time_s, height_cm, position FROM cmj_fatigue_points WHERE test_id = ? ORDER BY position, id');
+    return tests.map((t) => ({ ...t, points: pq.all(t.id) as Array<{ id: number; time_s: number | null; height_cm: number | null; position: number }> }));
+  }
+
+  function requireCmjSession(athleteId: number, sessionId: number) {
+    const s = db.prepare('SELECT id, session_date, position FROM cmj_sessions WHERE id = ? AND athlete_id = ?').get(sessionId, athleteId) as
+      | { id: number; session_date: string; position: number }
+      | undefined;
+    if (!s) throw new HttpError(404, 'Registro CMJ no encontrado para este deportista');
+    return s;
+  }
+
+  function requireFatigueTest(athleteId: number, testId: number) {
+    const t = db.prepare('SELECT id, test_date, position FROM cmj_fatigue_tests WHERE id = ? AND athlete_id = ?').get(testId, athleteId) as
+      | { id: number; test_date: string; position: number }
+      | undefined;
+    if (!t) throw new HttpError(404, 'Prueba de fatiga no encontrada para este deportista');
+    return t;
+  }
+
+  /** Tiempo (s) opcional: número finito ≥ 0 o vacío. */
+  function timeField(body: Record<string, unknown>): number | null | undefined {
+    const t = optNumber(body, 'time_s');
+    if (t != null && t < 0) throw new HttpError(400, 'El tiempo no puede ser negativo');
+    return t;
+  }
+
+  /**
+   * Datos CMJ de un deportista: sus registros habituales y pruebas de fatiga + el historial de la MISMA persona en la
+   * temporada actual (todos sus ciclos), que es la base del CV histórico y del cambio significativo.
+   */
+  app.get('/api/athletes/:athleteId/cmj', (req, res) => {
+    const a = requireCmjAthlete(intParam(req.params.athleteId, 'athleteId'));
+    const c = requireCycle(a.cycle_id);
+    const season = requireSeason(c.season_id);
+    const history = (
+      db
+        .prepare(
+          `SELECT cs.id, cs.athlete_id, cs.session_date, cs.position, c.id AS cycle_id, c.name AS cycle_name, c.number AS cycle_number
+             FROM cmj_sessions cs JOIN athletes a ON a.id = cs.athlete_id JOIN cycles c ON c.id = a.cycle_id
+            WHERE a.person_id = ? AND a.exercise = 'cmj' AND c.season_id = ?
+            ORDER BY cs.session_date, c.number, cs.position, cs.id`,
+        )
+        .all(a.person_id, season.id) as Array<{ id: number }>
+    ).map((h) => ({ ...h, heights: cmjHeights(h.id) }));
+    res.json({
+      athlete_id: a.id,
+      person_id: a.person_id,
+      cycle: { id: c.id, name: c.name, number: c.number },
+      season: { id: season.id, name: season.name },
+      sessions: cmjSessionsOf(a.id),
+      history,
+      fatigue: cmjFatigueOf(a.id),
+    });
+  });
+
+  app.post('/api/athletes/:athleteId/cmj/sessions', (req, res) => {
+    const a = requireCmjAthlete(intParam(req.params.athleteId, 'athleteId'));
+    const date = dateField(bodyOf(req), 'session_date', true)!;
+    const id = db.transaction(() => {
+      const { p } = db.prepare('SELECT COALESCE(MAX(position), 0) + 1 AS p FROM cmj_sessions WHERE athlete_id = ?').get(a.id) as { p: number };
+      return Number(
+        db.prepare('INSERT INTO cmj_sessions (athlete_id, session_date, position, created_at) VALUES (?, ?, ?, ?)').run(a.id, date, p, new Date().toISOString())
+          .lastInsertRowid,
+      );
+    })();
+    res.status(201).json({ ...requireCmjSession(a.id, id), heights: cmjHeights(id) });
+  });
+
+  /** Modifica la fecha y/o las alturas (array de hasta 5 valores; null = salto no registrado). */
+  app.patch('/api/athletes/:athleteId/cmj/sessions/:sessionId', (req, res) => {
+    const a = requireCmjAthlete(intParam(req.params.athleteId, 'athleteId'));
+    const s = requireCmjSession(a.id, intParam(req.params.sessionId, 'sessionId'));
+    const b = bodyOf(req);
+    const date = dateField(b, 'session_date', false);
+    let heights: (number | null)[] | undefined;
+    if ('heights' in b) {
+      const h = b.heights;
+      if (!Array.isArray(h) || h.length > CMJ_MAX_JUMPS || !h.every((x) => x === null || (typeof x === 'number' && Number.isFinite(x))))
+        throw new HttpError(400, `Alturas no válidas: hasta ${CMJ_MAX_JUMPS} números o vacíos`);
+      heights = h as (number | null)[];
+    }
+    db.transaction(() => {
+      if (date !== undefined) db.prepare('UPDATE cmj_sessions SET session_date = ? WHERE id = ?').run(date, s.id);
+      if (heights) {
+        db.prepare('DELETE FROM cmj_jumps WHERE session_id = ?').run(s.id);
+        const ins = db.prepare('INSERT INTO cmj_jumps (session_id, jump_number, height_cm) VALUES (?, ?, ?)');
+        heights.forEach((x, i) => x !== null && ins.run(s.id, i + 1, x));
+      }
+    })();
+    res.json({ ...requireCmjSession(a.id, s.id), heights: cmjHeights(s.id) });
+  });
+
+  app.delete('/api/athletes/:athleteId/cmj/sessions/:sessionId', (req, res) => {
+    const a = requireCmjAthlete(intParam(req.params.athleteId, 'athleteId'));
+    const s = requireCmjSession(a.id, intParam(req.params.sessionId, 'sessionId'));
+    db.prepare('DELETE FROM cmj_sessions WHERE id = ?').run(s.id); // cascada: saltos
+    res.status(204).end();
+  });
+
+  /** Nueva prueba de fatiga con sus tiempos (por defecto 5, 10 y 15 s), sin alturas. */
+  app.post('/api/athletes/:athleteId/cmj/fatigue', (req, res) => {
+    const a = requireCmjAthlete(intParam(req.params.athleteId, 'athleteId'));
+    const b = bodyOf(req);
+    const date = dateField(b, 'test_date', true)!;
+    let times: number[] = [...DEFAULT_FATIGUE_TIMES];
+    if ('times' in b) {
+      const t = b.times;
+      if (!Array.isArray(t) || t.length === 0 || t.length > 30 || !t.every((x) => typeof x === 'number' && Number.isFinite(x) && x >= 0))
+        throw new HttpError(400, 'Tiempos no válidos: entre 1 y 30 números ≥ 0 (s)');
+      times = t as number[];
+    }
+    const id = db.transaction(() => {
+      const { p } = db.prepare('SELECT COALESCE(MAX(position), 0) + 1 AS p FROM cmj_fatigue_tests WHERE athlete_id = ?').get(a.id) as { p: number };
+      const tid = Number(
+        db.prepare('INSERT INTO cmj_fatigue_tests (athlete_id, test_date, position, created_at) VALUES (?, ?, ?, ?)').run(a.id, date, p, new Date().toISOString())
+          .lastInsertRowid,
+      );
+      const ins = db.prepare('INSERT INTO cmj_fatigue_points (test_id, time_s, height_cm, position) VALUES (?, ?, NULL, ?)');
+      times.forEach((t, i) => ins.run(tid, t, i + 1));
+      return tid;
+    })();
+    res.status(201).json(cmjFatigueOf(a.id).find((t) => t.id === id));
+  });
+
+  app.patch('/api/athletes/:athleteId/cmj/fatigue/:testId', (req, res) => {
+    const a = requireCmjAthlete(intParam(req.params.athleteId, 'athleteId'));
+    const t = requireFatigueTest(a.id, intParam(req.params.testId, 'testId'));
+    const date = dateField(bodyOf(req), 'test_date', false);
+    if (date !== undefined) db.prepare('UPDATE cmj_fatigue_tests SET test_date = ? WHERE id = ?').run(date, t.id);
+    res.json(cmjFatigueOf(a.id).find((x) => x.id === t.id));
+  });
+
+  app.delete('/api/athletes/:athleteId/cmj/fatigue/:testId', (req, res) => {
+    const a = requireCmjAthlete(intParam(req.params.athleteId, 'athleteId'));
+    const t = requireFatigueTest(a.id, intParam(req.params.testId, 'testId'));
+    db.prepare('DELETE FROM cmj_fatigue_tests WHERE id = ?').run(t.id); // cascada: puntos
+    res.status(204).end();
+  });
+
+  /** Añade un instante temporal a una prueba (protocolo configurable). */
+  app.post('/api/athletes/:athleteId/cmj/fatigue/:testId/points', (req, res) => {
+    const a = requireCmjAthlete(intParam(req.params.athleteId, 'athleteId'));
+    const t = requireFatigueTest(a.id, intParam(req.params.testId, 'testId'));
+    const time = timeField(bodyOf(req)) ?? null;
+    const { p } = db.prepare('SELECT COALESCE(MAX(position), 0) + 1 AS p FROM cmj_fatigue_points WHERE test_id = ?').get(t.id) as { p: number };
+    const id = Number(db.prepare('INSERT INTO cmj_fatigue_points (test_id, time_s, height_cm, position) VALUES (?, ?, NULL, ?)').run(t.id, time, p).lastInsertRowid);
+    res.status(201).json(db.prepare('SELECT id, time_s, height_cm, position FROM cmj_fatigue_points WHERE id = ?').get(id));
+  });
+
+  function requireFatiguePoint(athleteId: number, pointId: number) {
+    const p = db
+      .prepare(
+        `SELECT p.id, p.time_s, p.height_cm, p.position FROM cmj_fatigue_points p JOIN cmj_fatigue_tests t ON t.id = p.test_id
+          WHERE p.id = ? AND t.athlete_id = ?`,
+      )
+      .get(pointId, athleteId) as { id: number; time_s: number | null; height_cm: number | null; position: number } | undefined;
+    if (!p) throw new HttpError(404, 'Instante de la prueba de fatiga no encontrado para este deportista');
+    return p;
+  }
+
+  app.patch('/api/athletes/:athleteId/cmj/fatigue-points/:pointId', (req, res) => {
+    const a = requireCmjAthlete(intParam(req.params.athleteId, 'athleteId'));
+    const p = requireFatiguePoint(a.id, intParam(req.params.pointId, 'pointId'));
+    const b = bodyOf(req);
+    const time = timeField(b);
+    const height = optNumber(b, 'height_cm');
+    db.prepare('UPDATE cmj_fatigue_points SET time_s = ?, height_cm = ? WHERE id = ?').run(
+      time === undefined ? p.time_s : time,
+      height === undefined ? p.height_cm : height,
+      p.id,
+    );
+    res.json(requireFatiguePoint(a.id, p.id));
+  });
+
+  app.delete('/api/athletes/:athleteId/cmj/fatigue-points/:pointId', (req, res) => {
+    const a = requireCmjAthlete(intParam(req.params.athleteId, 'athleteId'));
+    const p = requireFatiguePoint(a.id, intParam(req.params.pointId, 'pointId'));
+    db.prepare('DELETE FROM cmj_fatigue_points WHERE id = ?').run(p.id);
+    res.status(204).end();
+  });
+
   /* ---------- Importación T-Force (único punto de entrada, desde la ficha del deportista) ---------- */
   app.post(
     '/api/athletes/:athleteId/tforce/preview',
@@ -580,6 +816,36 @@ export function createApp(db: DB) {
    */
   app.get('/api/analysis/data', (req, res) => {
     const ex = exerciseParam(req.query.exercise as string | undefined);
+    if (!isVbtExerciseKey(ex)) {
+      // CMJ: deportistas con su contexto, registros habituales (saltos) y pruebas de fatiga. Sin datos VBT.
+      const athletes = db
+        .prepare(
+          `SELECT a.id AS athlete_id, a.person_id, p.name AS person_name, c.id AS cycle_id, c.name AS cycle_name,
+                  s.id AS season_id, s.name AS season_name, NULL AS one_rm_pre_kg, NULL AS one_rm_source
+             FROM athletes a JOIN persons p ON p.id = a.person_id JOIN cycles c ON c.id = a.cycle_id JOIN seasons s ON s.id = c.season_id
+            WHERE a.exercise = ? ORDER BY s.year, c.number, p.name`,
+        )
+        .all(ex);
+      const ids = (athletes as Array<{ athlete_id: number }>).map((a) => a.athlete_id);
+      return res.json({
+        exercise: ex,
+        velocity_type: null,
+        athletes,
+        series: [],
+        reps: [],
+        sessions: [],
+        cmj_sessions: ids.flatMap((id) => cmjSessionsOf(id).map((s) => ({ session_id: s.id, athlete_id: id, session_date: s.session_date, position: s.position, heights: s.heights }))),
+        cmj_fatigue: ids.flatMap((id) =>
+          cmjFatigueOf(id).map((t) => ({
+            test_id: t.id,
+            athlete_id: id,
+            test_date: t.test_date,
+            position: t.position,
+            points: t.points.map((p) => ({ time_s: p.time_s, height_cm: p.height_cm })),
+          })),
+        ),
+      });
+    }
     const vt = EXERCISES[ex].velocityVariable;
     const athletes = db
       .prepare(
@@ -619,8 +885,7 @@ export function createApp(db: DB) {
       .all(ex);
     const reps = db
       .prepare(
-        `SELECT r.id AS rep_id, r.series_id, r.rep_number, r.load_kg, ${vt === 'VMP' ? 'r.vmp_ms' : 'r.vmax_ms'} AS velocity_ms,
-                r.mean_propulsive_power_w AS power_w
+        `SELECT r.id AS rep_id, r.series_id, r.rep_number, r.load_kg, ${vt === 'VMP' ? 'r.vmp_ms' : 'r.vmax_ms'} AS velocity_ms
            FROM tforce_reps r JOIN tforce_series t ON t.id = r.series_id JOIN athletes a ON a.id = t.athlete_id
           WHERE a.exercise = ? ORDER BY r.series_id, r.rep_number`,
       )
@@ -632,7 +897,7 @@ export function createApp(db: DB) {
            FROM sessions s JOIN athletes a ON a.id = s.athlete_id WHERE a.exercise = ? ORDER BY s.athlete_id, s.position, s.id`,
       )
       .all(ex);
-    res.json({ exercise: ex, velocity_type: vt, athletes: withRm, series, reps, sessions });
+    res.json({ exercise: ex, velocity_type: vt, athletes: withRm, series, reps, sessions, cmj_sessions: [], cmj_fatigue: [] });
   });
 
   app.use('/api', (_req, _res, next) => next(new HttpError(404, 'Ruta no encontrada')));

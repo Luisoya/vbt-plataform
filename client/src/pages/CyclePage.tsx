@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api, type CycleDTO } from '../api.ts';
 import { Loading, NotFound, Shell, cycleCrumbs } from '../App.tsx';
-import { EXERCISES, EXERCISE_KEYS } from '../../../shared/exercises.ts';
+import { EXERCISES, EXERCISE_KEYS, exerciseTag } from '../../../shared/exercises.ts';
 import { InlineRename } from '../components/InlineRename.tsx';
 
 export function CyclePage() {
@@ -29,11 +29,12 @@ export function CyclePage() {
       const msg =
         `¿Eliminar el «${s.cycle.name}» de la ${s.season.name}?\n\n` +
         `Se borrarán de forma permanente:\n` +
-        `· ${s.athletes} deportista(s) de este ciclo (en los 3 ejercicios)\n` +
+        `· ${s.athletes} deportista(s) de este ciclo (en todos los ejercicios)\n` +
         `· ${r.test_points} par(es) carga-velocidad de Pre-test y Post-test\n` +
         `· ${r.sessions} sesión(es) de seguimiento\n` +
         `· ${r.status_entries} registro(s) del estado del deportista\n` +
-        `· ${r.imported_series} serie(s) importada(s) de T-Force\n\n` +
+        `· ${r.imported_series} serie(s) importada(s) de T-Force\n` +
+        `· ${r.cmj_sessions} registro(s) CMJ habitual y ${r.cmj_fatigue_tests} prueba(s) CMJ-fatiga\n\n` +
         `Las demás temporadas y ciclos no se modifican. Esta acción no se puede deshacer.`;
       if (!window.confirm(msg)) return;
       await api.deleteCycle(s.cycle.id, s.season.id);
@@ -74,7 +75,7 @@ export function CyclePage() {
                 </div>
               </div>
               <div>
-                <span className="badge">{ex.velocityVariable}</span>
+                <span className="badge">{exerciseTag(ex)}</span>
               </div>
             </Link>
           );
